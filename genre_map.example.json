@@ -1,0 +1,51 @@
+{
+  "_readme": [
+    "Genre alias/hide map — rename model genre labels to your own vocabulary",
+    "(e.g. for Rekordbox) and hide labels you never want written.",
+    "",
+    "Copy this file to ~/essentia_models/genre_map.json to have it picked up",
+    "automatically, or pass it explicitly with:  --genre-map /path/to/file.json",
+    "",
+    "Keys under 'aliases' match either the raw model label (Parent---Child)",
+    "or the formatted tag (e.g. 'Electronic - Tech House'); matching is",
+    "case-insensitive. The value is the exact tag text that gets written.",
+    "Entries under 'hide' are dropped entirely. Aliased duplicates are merged."
+  ],
+  "aliases": {
+    "Electronic---Drum n Bass": "Drum & Bass",
+    "Electronic---Tech House": "Tech House",
+    "Electronic---Deep House": "Deep House",
+    "Electronic---Progressive House": "Progressive House",
+    "Electronic---Minimal Techno": "Minimal / Deep Tech",
+    "Electronic---UK Garage": "UK Garage",
+    "Electronic---UK Funky": "UK Funky",
+    "Electronic---Speed Garage": "Speed Garage",
+    "Electronic---Juke": "Footwork / Juke",
+    "Electronic---Footwork": "Footwork / Juke",
+    "Electronic---Ghettotech": "Ghettotech",
+    "Electronic---Bassline": "Bassline",
+    "Electronic---Breaks": "Breaks",
+    "Electronic---Tribal House": "Afro / Tribal House",
+    "Hip Hop---Favela Funk": "Baile Funk",
+    "Hip Hop---Kwaito": "Kwaito",
+    "Hip Hop---Trap": "Trap",
+    "Latin---Reggaeton": "Reggaeton",
+    "Reggae---Dancehall": "Dancehall"
+  },
+  "hide": [
+    "Non-Music---Audiobook",
+    "Non-Music---Comedy",
+    "Non-Music---Dialogue",
+    "Non-Music---Field Recording",
+    "Non-Music---Interview",
+    "Non-Music---Monolog",
+    "Non-Music---Poetry",
+    "Non-Music---Political",
+    "Non-Music---Promotional",
+    "Non-Music---Radioplay",
+    "Non-Music---Religious",
+    "Non-Music---Spoken Word",
+    "Non-Music---Special Effects",
+    "Non-Music---Speech"
+  ]
+}
