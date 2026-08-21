@@ -29,12 +29,16 @@ COPY requirements.txt .
 RUN uv pip install --system --no-cache mutagen numpy
 
 # Download ML models at build time
+# Build with --build-arg INCLUDE_MAEST=1 to also bake in the MAEST
+# high-accuracy 519-genre model (+332MB image size)
+ARG INCLUDE_MAEST=0
 COPY download_models.sh .
 ENV HOME=/app
-RUN sed -i 's/\r$//' download_models.sh && bash download_models.sh
+RUN sed -i 's/\r$//' download_models.sh \
+    && bash download_models.sh $([ "$INCLUDE_MAEST" = "1" ] && echo --maest)
 
 # Copy application code
-COPY tag_music.py docker-entrypoint.py ./
+COPY tag_music.py train_custom_genres.py docker-entrypoint.py genre_map.example.json ./
 
 # Suppress noisy TensorFlow logs (INFO + WARNING)
 ENV TF_CPP_MIN_LOG_LEVEL=3

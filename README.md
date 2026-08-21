@@ -15,7 +15,10 @@ Analyze your music collection using machine learning and write accurate genre an
 ## ✨ Features
 
 - 🎯 **Audio-based analysis** - Analyzes actual audio content, not metadata lookups
-- 🎼 **400 genre classifications** - Uses Discogs taxonomy for detailed genre tagging
+- 🎼 **Up to 519 genre classifications** - Uses the Discogs taxonomy for detailed genre tagging
+- 🧠 **Selectable ML models** - Fast Discogs-EffNet (400 genres) or the newer, bigger MAEST transformer (519 genres, higher accuracy)
+- 🎓 **Trainable custom genres** - Teach it genres no pretrained model knows (Amapiano, Gqom, Afro House, Phonk, ...) from your own crates
+- 🗺️ **Genre mapping** - Rename/hide genre labels to match your own vocabulary (great for Rekordbox)
 - 😊 **Mood detection** - Detects moods like energetic, dark, happy, aggressive, etc.
 - 🎚️ **Analysis mode selection** - Choose genres only, moods only, or both per run
 - � **Default library path** - Save your library root; browse it with an arrow-key folder navigator on every run
@@ -63,7 +66,7 @@ Tags written:
 
 - **Python 3.8+**
 - **Linux** (Debian/Ubuntu recommended, also works on macOS)
-- **~100MB disk space** for models
+- **~100MB disk space** for models (+332MB for the optional MAEST model)
 - **8GB+ RAM** recommended
 
 ### Installation
@@ -83,6 +86,9 @@ pip install essentia-tensorflow mutagen numpy
 
 # 4. Download ML models (~87MB)
 bash download_models.sh
+
+# Optional: also download the newer high-accuracy MAEST model (519 genres, +332MB)
+bash download_models.sh --maest
 ```
 
 ### First Run
@@ -119,6 +125,10 @@ MUSIC_DIR=/path/to/music docker compose run --rm essentia-tagger /music --auto -
 
 # Process a single file
 MUSIC_DIR=/path/to/music docker compose run --rm essentia-tagger /music/song.flac --auto --single-file
+
+# Build with the high-accuracy MAEST model baked in (+332MB image), then use it
+INCLUDE_MAEST=1 docker compose build essentia-tagger
+MUSIC_DIR=/path/to/music docker compose run --rm essentia-tagger /music --auto --model maest
 ```
 
 ### GPU mode (NVIDIA)
@@ -166,15 +176,22 @@ python tag_music.py /path/to/music --auto --dry-run
 |----------|-------|-------------|---------|
 | `--auto` | `-a` | Non-interactive mode | - |
 | `--single-file` | `-f` | Process single file | - |
+| `--model BACKEND` | `-m` | Genre model: `effnet` or `maest` | effnet |
 | `--genres N` | `-g` | Number of genres | 3 |
 | `--genre-threshold PCT` | `-gt` | Genre confidence % | 15 |
 | `--genre-format STYLE` | `-gf` | Format style | parent_child |
+| `--custom-model PREFIX` | - | Custom genre model (or `none`) | auto-detect |
+| `--custom-threshold PCT` | - | Custom genre confidence % | 50 |
+| `--custom-only` | - | Tag only custom genres | - |
+| `--genre-map FILE` | - | Genre alias/hide map (or `none`) | auto-detect |
 | `--no-genres` | - | Disable genre analysis | - |
 | `--no-moods` | - | Disable mood analysis | - |
 | `--mood-threshold PCT` | `-mt` | Mood confidence % | 0.5 |
 | `--dry-run` | `-d` | Don't write tags | - |
 | `--overwrite` | `-o` | Overwrite existing tags | - |
 | `--quiet` | `-q` | Minimal output | - |
+| `--workers N` | `-w` | Parallel workers (1 = sequential) | half of CPU cores |
+| `--max-duration SECS` | - | Seconds of audio analyzed per track (0 = all) | 300 |
 | `--log-dir DIR` | - | Log file directory | ./ |
 | `--model-dir DIR` | - | Essentia models directory | ~/essentia_models |
 | `--library DIR` | - | Set & save default library path | - |
@@ -182,6 +199,114 @@ python tag_music.py /path/to/music --auto --dry-run
 > **Note:** `--no-genres` and `--no-moods` cannot be used together — at least one analysis type must be enabled.
 
 > **Tip:** Use `--library /path/to/library` once to save your library root. It is stored in `~/.essentia_tagger.json` and used automatically in future interactive runs.
+
+---
+
+## 🧠 Choosing a Genre Model
+
+Two genre models are available (interactive prompt or `--model`):
+
+| | `effnet` (default) | `maest` |
+|---|---|---|
+| Architecture | Discogs-EffNet (CNN) | MAEST-30s (audio transformer, 2024) |
+| Genre classes | 400 (Discogs taxonomy) | **519** (Discogs23 taxonomy, trained on 4M tracks) |
+| Accuracy | Good | **Better** (state of the art for this taxonomy) |
+| Speed (CPU) | ~5-15s per track | ~10x slower |
+| RAM per worker | ~1GB | ~2GB |
+| Download size | ~87MB (standard set) | +332MB (`bash download_models.sh --maest`) |
+
+The MAEST model's 119 extra styles include many DJ-relevant genres missing from the 400-class model:
+
+> **Electronic:** Footwork, UK Funky, Ghettotech, Glitch Hop, Baltimore Club, Witch House, Neo Trance, Hard Beat, J-Core, Lento Violento, Doomcore, Electroacoustic
+> **Hip Hop:** Trap, Kwaito, Favela Funk (baile funk), Hyphy, Hiplife, Beatbox
+> **Latin:** Bachata, Timba, Axé, Choro, Lambada, and more
+> **Plus** dozens of additional world/folk styles (Mbalax, Bhangra, Gamelan, Zydeco, ...)
+
+```bash
+bash download_models.sh --maest
+python tag_music.py /path/to/music --auto --model maest
+```
+
+> **Note:** With `--model maest` and parallel workers, keep `--workers` at 1-2 — each worker loads its own copy of the model (~2GB RAM each).
+
+---
+
+## 🎓 Custom Genres — Amapiano, Gqom, Afro House & Friends
+
+Some genres exist in **no published pretrained model** — Amapiano, Gqom, Afro House, Phonk, Jersey Club, Drill and other newer scene genres aren't in either Discogs taxonomy. For these, train your own genre model **from your own music** in minutes:
+
+```bash
+# 1. Make one folder per genre with 20+ representative tracks each
+#    (more tracks = better accuracy; 50+ is great)
+training/
+├── Amapiano/
+├── Gqom/
+├── Afro House/
+├── 3 Step/
+└── Other/        <- IMPORTANT: a random mix of tracks from the REST of your
+                     library. Never written as a tag — it teaches the model
+                     when NOT to fire, which prevents false positives.
+
+# 2. Train (extracts embeddings once, then trains in seconds on CPU)
+python train_custom_genres.py /path/to/training
+
+# 3. Tag! The model is auto-detected from ~/essentia_models/custom_genres
+python tag_music.py /path/to/music --auto
+```
+
+How it works: your tracks are converted to embeddings with the same Discogs-EffNet model the tagger already uses, and a small classifier is trained on top (transfer learning — the same technique MTG uses to build its own classification heads). The trainer prints validation accuracy per genre so you know whether e.g. your Amapiano and Afro House folders are actually separable before you tag anything.
+
+When tagging, the winning custom genre (above `--custom-threshold`, default 50%) is written **first**, followed by the built-in model's genres:
+
+```
+🎯 Custom: Amapiano (93.4%)
+🎸 Formatted: Amapiano, Electronic - Deep House, Electronic - Tribal House
+```
+
+Useful variations:
+
+```bash
+# Tag ONLY your custom genres (skip the built-in genre model entirely — fast!)
+python tag_music.py /path/to/music --auto --custom-only
+
+# Stricter threshold, custom model stored elsewhere
+python tag_music.py /path/to/music --auto \
+    --custom-model ~/models/dj_genres --custom-threshold 70
+
+# Ignore an auto-detected custom model for this run
+python tag_music.py /path/to/music --auto --custom-model none
+```
+
+> **DJ tip:** your genre playlists/crates are ready-made training data. Export each genre playlist's files into a folder (e.g. with your DJ software's export feature or a file manager) and point the trainer at it. Retrain any time you refine your crates — training is fast once you have the folders.
+
+---
+
+## 🗺️ Genre Mapping (Rekordbox-Friendly Names)
+
+Rename model labels to *your* vocabulary and hide labels you never want, with a small JSON file:
+
+```json
+{
+  "aliases": {
+    "Electronic---Drum n Bass": "Drum & Bass",
+    "Electronic---Tech House": "Tech House",
+    "Hip Hop---Favela Funk": "Baile Funk",
+    "Electronic---Footwork": "Footwork / Juke",
+    "Electronic---Juke": "Footwork / Juke"
+  },
+  "hide": ["Non-Music---Interview", "Non-Music---Dialogue"]
+}
+```
+
+- Keys match the raw label (`Parent---Child`) **or** the formatted tag; matching is case-insensitive.
+- Two labels aliased to the same name are merged into one tag (see Footwork/Juke above).
+- Copy `genre_map.example.json` (included, with a ready-made DJ mapping) to `~/essentia_models/genre_map.json` and it is picked up automatically; or pass `--genre-map /path/to/map.json`.
+
+**Rekordbox tips:**
+
+- Rekordbox shows the genre field as a single string — keep `--genres 2` or `3` so the column stays readable, or use `--genres 1` for a single clean genre per track.
+- The `child_only` format (`--genre-format child_only`) drops the `Electronic - ` prefixes, which reads much better in the Rekordbox browser.
+- Re-import the tracks (or reload tags) in Rekordbox after tagging to see the new genres.
 
 ---
 
@@ -410,13 +535,26 @@ MOODS (passed threshold - 2 total):
 
 ## 🎓 Understanding the Models
 
-### Genre Model: Discogs-400
+### Genre Model: Discogs-400 (`effnet`, default)
 
 - **Classes:** 400 genre/style categories from Discogs taxonomy
 - **Architecture:** EfficientNet-based CNN
 - **Training:** Supervised learning on Discogs-tagged releases
 - **Strengths:** Very detailed genre classification
 - **Example classes:** `Hip-Hop---Golden Age Hip Hop`, `Rock---Shoegaze`, `Electronic---Deep House`
+
+### Genre Model: MAEST Discogs-519 (`maest`, optional)
+
+- **Classes:** 519 genre/style categories from the newer Discogs23 taxonomy
+- **Architecture:** MAEST-30s — Music Audio Efficient Spectrogram Transformer (Alonso-Jiménez et al., ISMIR 2023; 2024 release trained on 4M tracks)
+- **Strengths:** Higher accuracy than EffNet and 119 additional styles (Footwork, UK Funky, Trap, Kwaito, Favela Funk, ...)
+- **Trade-off:** ~332MB model, roughly 10x slower on CPU, ~2GB RAM per worker
+
+### Custom Genre Models (optional, user-trained)
+
+- **Classes:** whatever you train — Amapiano, Gqom, Afro House, Phonk, ...
+- **Architecture:** softmax classifier on Discogs-EffNet embeddings (transfer learning)
+- **Training:** `train_custom_genres.py` on folders of your own tracks
 
 ### Mood Model: MTG-Jamendo
 
@@ -435,11 +573,12 @@ MOODS (passed threshold - 2 total):
 
 ## ⚡ Performance
 
-**Processing Speed** (CPU-only, Intel i3-4150T @ 3.00GHz):
+**Processing Speed** (CPU-only, Intel i3-4150T @ 3.00GHz, default `effnet` model):
 
 - **~5-15 seconds** per track (varies by length and complexity)
 - **~500 tracks** = 2-4 hours
 - **~2000 tracks** = 8-16 hours
+- The optional `maest` model is roughly **10x slower** on CPU — best for overnight runs or GPU
 
 **Tips for faster processing:**
 
@@ -573,7 +712,22 @@ Use mood tags to create dynamic playlists (energetic workout mixes, relaxing eve
 
 ## 📋 Changelog
 
-### v2.0.0 (Latest)
+### v2.1.0 (Latest)
+
+#### New Features
+
+- **MAEST model support** — New optional genre backend using MTG's MAEST-30s audio transformer trained on the Discogs23 dataset (4M tracks). 519 genre classes (vs 400), notably better accuracy, and 119 extra styles including Footwork, UK Funky, Ghettotech, Glitch Hop, Trap, Kwaito, Favela Funk, Baltimore Club and Witch House. Download with `bash download_models.sh --maest`, use with `--model maest` (or pick it in the interactive model prompt). Handles tracks shorter than 30s. Docker images can bake it in via `INCLUDE_MAEST=1`.
+- **Custom genre training** — New `train_custom_genres.py` trains a personal genre model from folders of your own tracks, for genres missing from every pretrained model (Amapiano, Gqom, Afro House, Phonk, Jersey Club, ...). Transfer learning on the existing Discogs-EffNet embeddings; trains in seconds on CPU, reports per-genre validation accuracy, supports an `Other` background class to prevent false positives. The tagger auto-detects `~/essentia_models/custom_genres` or takes `--custom-model`; `--custom-threshold` controls confidence and `--custom-only` skips the built-in genre model entirely.
+- **Genre alias/hide map** — Optional JSON map (`--genre-map`, or auto-detected at `~/essentia_models/genre_map.json`) renames model labels to your own vocabulary (e.g. `Electronic---Drum n Bass` → `Drum & Bass` for Rekordbox) and hides labels you never want; aliased duplicates are merged. Ships with `genre_map.example.json`.
+- **`--model-dir` now works in interactive mode** too (previously only applied with `--auto`).
+
+#### Improvements
+
+- Analysis/model-loading logic unified between sequential mode and parallel workers (previously duplicated with slightly divergent behavior).
+- Parallel worker count is automatically capped at 2 when using MAEST (each worker loads its own ~2GB model) unless `--workers` is set explicitly.
+- `download_models.sh` now skips files that are already downloaded.
+
+### v2.0.0
 
 #### New Features
 

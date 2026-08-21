@@ -45,15 +45,54 @@ AUDIO_EXTENSIONS = {
     '.dsf',                     # DSD Stream File - ID3v2
 }
 
-# Model directory (fixed)
+# Model directory (overridable with --model-dir)
 MODEL_DIR = os.path.expanduser('~/essentia_models')
 
-# Model files
-EMBEDDING_MODEL = f"{MODEL_DIR}/discogs-effnet-bs64-1.pb"
-GENRE_MODEL = f"{MODEL_DIR}/genre_discogs400-discogs-effnet-1.pb"
-GENRE_METADATA = f"{MODEL_DIR}/genre_discogs400-discogs-effnet-1.json"
-MOOD_MODEL = f"{MODEL_DIR}/mtg_jamendo_moodtheme-discogs-effnet-1.pb"
-MOOD_METADATA = f"{MODEL_DIR}/mtg_jamendo_moodtheme-discogs-effnet-1.json"
+# Model files (all resolved relative to MODEL_DIR at load time)
+EMBEDDING_MODEL_FILE = 'discogs-effnet-bs64-1.pb'
+MOOD_MODEL_FILE = 'mtg_jamendo_moodtheme-discogs-effnet-1.pb'
+MOOD_METADATA_FILE = 'mtg_jamendo_moodtheme-discogs-effnet-1.json'
+
+# Selectable genre model backends.
+# - effnet: Discogs-EffNet embeddings + Discogs-400 classification head.
+#   Small and fast; the original backend of this tool.
+# - maest:  MAEST-30s transformer (2024) trained on the Discogs23 dataset
+#   (4M tracks, 519 styles). More accurate and covers 119 additional styles
+#   (Footwork, UK Funky, Ghettotech, Glitch Hop, Kwaito, Trap, Favela Funk,
+#   Baltimore Club, Witch House, ...) at the cost of a ~332MB model and
+#   roughly 10x slower CPU inference.
+GENRE_BACKENDS = {
+    'effnet': {
+        'label': 'Discogs-EffNet (fast, 400 genres)',
+        'genre_model': 'genre_discogs400-discogs-effnet-1.pb',
+        'genre_metadata': 'genre_discogs400-discogs-effnet-1.json',
+    },
+    'maest': {
+        'label': 'MAEST-30s (519 genres, higher accuracy, slower)',
+        'genre_model': 'discogs-maest-30s-pw-519l-2.pb',
+        'genre_metadata': 'discogs-maest-30s-pw-519l-2.json',
+        # Sigmoid predictions output node of the frozen MAEST graph
+        'output_node': 'PartitionedCall/Identity_13',
+    },
+}
+DEFAULT_BACKEND = 'effnet'
+
+# Default location of a user-trained custom genre model (see
+# train_custom_genres.py). If <prefix>.json + <prefix>.npz exist they can be
+# used to tag genres missing from the built-in models (Amapiano, Gqom, ...).
+CUSTOM_MODEL_DEFAULT_PREFIX = 'custom_genres'
+
+# Custom-model classes with these names are treated as a negative/background
+# class and never written as tags.
+CUSTOM_IGNORE_CLASSES = {'other', '_other', 'none', 'background'}
+
+# Default genre alias/hide map file (auto-used when present in MODEL_DIR)
+GENRE_MAP_DEFAULT_FILE = 'genre_map.json'
+
+
+def model_path(filename, model_dir=None):
+    """Resolve a model file name against the (possibly overridden) model dir"""
+    return os.path.join(model_dir or MODEL_DIR, filename)
 
 
 def format_genre_tag(raw_genre, style='parent_child'):
@@ -105,15 +144,126 @@ def format_genre_tag(raw_genre, style='parent_child'):
 def format_mood_tag(raw_mood):
     """
     Format mood tags for better readability
-    
+
     Args:
         raw_mood: Raw mood string
-    
+
     Returns:
         Formatted mood string (capitalized, etc.)
     """
     # Capitalize first letter of each word
     return raw_mood.title()
+
+
+def resolve_custom_model_path(path_or_prefix):
+    """Resolve a custom genre model argument to a (json_path, npz_path) pair.
+
+    Accepts the path with or without the .json/.npz extension.
+    Returns None if the pair cannot be found.
+    """
+    if not path_or_prefix:
+        return None
+    p = os.path.expanduser(str(path_or_prefix))
+    if p.endswith('.json') or p.endswith('.npz'):
+        p = p.rsplit('.', 1)[0]
+    json_path, npz_path = p + '.json', p + '.npz'
+    if os.path.isfile(json_path) and os.path.isfile(npz_path):
+        return json_path, npz_path
+    return None
+
+
+def load_custom_model(path_or_prefix):
+    """Load a user-trained custom genre model (see train_custom_genres.py).
+
+    Returns a dict with weights and class names, or raises ValueError with an
+    actionable message.
+    """
+    resolved = resolve_custom_model_path(path_or_prefix)
+    if not resolved:
+        raise ValueError(
+            f"Custom genre model not found: {path_or_prefix} "
+            f"(expected <prefix>.json and <prefix>.npz — train one with train_custom_genres.py)"
+        )
+    json_path, npz_path = resolved
+    with open(json_path, 'r', encoding='utf-8') as f:
+        meta = json.load(f)
+    data = np.load(npz_path)
+    model = {
+        'classes': meta['classes'],
+        'W': data['W'].astype(np.float32),
+        'b': data['b'].astype(np.float32),
+        'feat_mean': data['feat_mean'].astype(np.float32),
+        'feat_std': data['feat_std'].astype(np.float32),
+        'name': meta.get('name', os.path.basename(json_path).rsplit('.', 1)[0]),
+    }
+    if model['W'].shape[1] != len(model['classes']):
+        raise ValueError("Custom genre model is corrupt: weight/class count mismatch")
+    return model
+
+
+def predict_custom_genres(custom_model, embeddings):
+    """Predict custom genre probabilities from EffNet embeddings.
+
+    Embeddings are mean-pooled over time to a single track vector, matching
+    how train_custom_genres.py builds its training features.
+    Returns a list of (class_name, probability) sorted by probability.
+    """
+    emb = np.asarray(embeddings, dtype=np.float32)
+    x = emb.reshape(-1, emb.shape[-1]).mean(axis=0)
+    x = (x - custom_model['feat_mean']) / custom_model['feat_std']
+    z = x @ custom_model['W'] + custom_model['b']
+    z -= z.max()
+    p = np.exp(z)
+    p /= p.sum()
+    ranked = sorted(zip(custom_model['classes'], p.tolist()), key=lambda t: t[1], reverse=True)
+    return ranked
+
+
+def load_genre_map(path):
+    """Load a genre alias/hide map from a JSON file.
+
+    Format:
+        {
+          "aliases": {"Electronic---Drum n Bass": "Drum & Bass", ...},
+          "hide":    ["Non-Music---Dialogue", ...]
+        }
+    Keys/entries match either the raw model label ("Parent---Child") or the
+    formatted tag; matching is case-insensitive.
+    """
+    with open(os.path.expanduser(path), 'r', encoding='utf-8') as f:
+        raw = json.load(f)
+    aliases = {str(k).lower(): str(v) for k, v in (raw.get('aliases') or {}).items()}
+    hide = {str(h).lower() for h in (raw.get('hide') or [])}
+    return {'aliases': aliases, 'hide': hide}
+
+
+def apply_genre_map(genres, genre_format, genre_map):
+    """Format genre entries and apply the alias/hide map with deduplication.
+
+    Args:
+        genres: list of {'label': raw_label, 'confidence': float}
+        genre_format: formatting style for format_genre_tag
+        genre_map: dict from load_genre_map, or None
+
+    Returns:
+        (kept_genres, formatted_tags) — parallel lists after hiding/aliasing
+    """
+    aliases = (genre_map or {}).get('aliases', {})
+    hide = (genre_map or {}).get('hide', set())
+    kept, formatted, seen = [], [], set()
+    for g in genres:
+        raw = g['label']
+        tag = format_genre_tag(raw, style=genre_format)
+        if raw.lower() in hide or tag.lower() in hide:
+            continue
+        tag = aliases.get(raw.lower(), aliases.get(tag.lower(), tag))
+        key = tag.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(g)
+        formatted.append(tag)
+    return kept, formatted
 
 
 class Logger:
@@ -165,11 +315,19 @@ Model Directory: {MODEL_DIR}
 Analysis Mode: {mode_label}
 """
         if config.enable_genres:
+            backend_label = GENRE_BACKENDS[config.genre_backend]['label']
             config_text += f"""Genre Settings:
+  - Genre model: {config.genre_backend} ({backend_label})
   - Number of genres: {config.top_n_genres}
   - Confidence threshold: {config.genre_threshold:.1%}
   - Genre format: {config.genre_format}
 """
+            if config.custom_model_path:
+                config_text += f"""  - Custom genre model: {config.custom_model_path} (threshold: {config.custom_threshold:.0%})
+  - Custom genres only: {config.custom_only}
+"""
+            if config.genre_map:
+                config_text += f"  - Genre map: {len(config.genre_map['aliases'])} aliases, {len(config.genre_map['hide'])} hidden\n"
         if config.enable_moods:
             config_text += f"""Mood Settings:
   - Confidence threshold: {config.mood_threshold:.1%}
@@ -203,6 +361,12 @@ FILE: {relative_path}
             log_entry += "GENRES: Disabled\n"
         else:
             log_entry += "GENRES: None passed threshold\n"
+
+        # Custom genre model predictions
+        if results.get('all_custom_debug'):
+            log_entry += "\nCUSTOM GENRE MODEL (all probabilities):\n"
+            for label, conf in results['all_custom_debug']:
+                log_entry += f"  • {label}: {conf:.2%}\n"
         
         # Formatted genres
         if results.get('formatted_genres'):
@@ -304,171 +468,301 @@ class Config:
         self.default_library_path = None
         self.workers = max(1, (os.cpu_count() or 2) // 2)
         self.max_audio_duration = 300  # seconds — cap audio sent to TF models
+        self.genre_backend = DEFAULT_BACKEND   # 'effnet' or 'maest'
+        self.custom_model_path = None          # prefix of <p>.json/<p>.npz, or None
+        self.custom_threshold = 0.5            # min softmax prob to tag a custom genre
+        self.custom_only = False               # tag only custom genres (skip built-in genre model)
+        self.genre_map = None                  # loaded alias/hide map dict, or None
+
+    def to_analysis_dict(self):
+        """Plain-dict snapshot of the fields the analysis code needs.
+
+        Used both by the in-process analyzer and as the picklable payload
+        sent to multiprocessing workers.
+        """
+        return {
+            'enable_genres': self.enable_genres,
+            'enable_moods': self.enable_moods,
+            'top_n_genres': self.top_n_genres,
+            'genre_threshold': self.genre_threshold,
+            'mood_threshold': self.mood_threshold,
+            'genre_format': self.genre_format,
+            'overwrite_existing': self.overwrite_existing,
+            'dry_run': self.dry_run,
+            'write_confidence_tags': self.write_confidence_tags,
+            'verbose': self.verbose,
+            'max_audio_duration': self.max_audio_duration,
+            'genre_backend': self.genre_backend,
+            'custom_model_path': self.custom_model_path,
+            'custom_threshold': self.custom_threshold,
+            'custom_only': self.custom_only,
+            'genre_map': self.genre_map,
+        }
 
 
-class EssentiaAnalyzer:
-    """Analyze audio files with Essentia models"""
-    
-    def __init__(self, config, logger):
-        self.config = config
-        self.logger = logger
-        
-        logger.log("\n🔄 Loading models...")
-        
-        import essentia
-        essentia.log.warningActive = False
-        from essentia.standard import TensorflowPredictEffnetDiscogs, TensorflowPredict2D
-        
-        self.embedding_model = TensorflowPredictEffnetDiscogs(
-            graphFilename=EMBEDDING_MODEL,
+def load_analysis_models(model_dir, cfg, log=None):
+    """Load every TF model required by the given analysis configuration.
+
+    Shared by the sequential analyzer and each multiprocessing worker.
+
+    Args:
+        model_dir: directory containing the downloaded models
+        cfg: dict from Config.to_analysis_dict()
+        log: optional callable for status messages
+
+    Returns:
+        dict with any of the keys:
+            embedding    - EffNet embedding model (for moods / effnet genres / custom)
+            genre_head   - Discogs-400 head (effnet backend)
+            genre_labels - class list of the active built-in genre model
+            maest        - MAEST model predicting 519 styles directly
+            mood / mood_labels
+            custom       - user-trained custom genre model
+    """
+    def _log(msg):
+        if log:
+            log(msg)
+
+    import essentia
+    essentia.log.warningActive = False
+    from essentia import standard as es_standard
+    from essentia.standard import TensorflowPredictEffnetDiscogs, TensorflowPredict2D
+
+    backend = cfg.get('genre_backend', DEFAULT_BACKEND)
+    if backend not in GENRE_BACKENDS:
+        raise ValueError(f"Unknown genre model backend: {backend}")
+
+    models = {}
+    genres_on = cfg['enable_genres']
+    use_builtin_genres = genres_on and not cfg.get('custom_only')
+    use_custom = genres_on and cfg.get('custom_model_path')
+
+    # EffNet embeddings feed moods, the effnet genre head and custom models
+    need_embedding = (
+        cfg['enable_moods']
+        or (use_builtin_genres and backend == 'effnet')
+        or bool(use_custom)
+    )
+    if need_embedding:
+        emb_path = model_path(EMBEDDING_MODEL_FILE, model_dir)
+        if not os.path.isfile(emb_path):
+            raise FileNotFoundError(
+                f"Embedding model missing: {emb_path}\n"
+                f"      Run: bash download_models.sh"
+            )
+        models['embedding'] = TensorflowPredictEffnetDiscogs(
+            graphFilename=emb_path,
             output="PartitionedCall:1"
         )
-        
-        # Conditionally load genre model
-        self.genre_model = None
-        self.genre_labels = None
-        if config.enable_genres:
-            self.genre_model = TensorflowPredict2D(
-                graphFilename=GENRE_MODEL,
+
+    if use_builtin_genres:
+        spec = GENRE_BACKENDS[backend]
+        genre_path = model_path(spec['genre_model'], model_dir)
+        meta_path = model_path(spec['genre_metadata'], model_dir)
+        if not os.path.isfile(genre_path) or not os.path.isfile(meta_path):
+            hint = "bash download_models.sh --maest" if backend == 'maest' else "bash download_models.sh"
+            raise FileNotFoundError(
+                f"Genre model for backend '{backend}' missing: {genre_path}\n"
+                f"      Run: {hint}"
+            )
+        if backend == 'maest':
+            predict_maest = getattr(es_standard, 'TensorflowPredictMAEST', None)
+            if predict_maest is None:
+                raise RuntimeError(
+                    "This essentia-tensorflow build has no TensorflowPredictMAEST support.\n"
+                    "      Upgrade with: pip install -U essentia-tensorflow"
+                )
+            # lastPatchMode='repeat' keeps tracks shorter than the 30s patch
+            # size analyzable (discard mode errors out on them)
+            models['maest'] = predict_maest(
+                graphFilename=genre_path,
+                output=spec['output_node'],
+                lastPatchMode='repeat'
+            )
+        else:
+            models['genre_head'] = TensorflowPredict2D(
+                graphFilename=genre_path,
                 input="serving_default_model_Placeholder",
                 output="PartitionedCall"
             )
-            with open(GENRE_METADATA, 'r') as f:
-                metadata = json.load(f)
-                self.genre_labels = metadata['classes']
-            logger.log(f"   ✅ Loaded {len(self.genre_labels)} genre classes")
+        with open(meta_path, 'r', encoding='utf-8') as f:
+            models['genre_labels'] = json.load(f)['classes']
+        _log(f"   ✅ Loaded {GENRE_BACKENDS[backend]['label']} — {len(models['genre_labels'])} genre classes")
+
+    if use_custom:
+        models['custom'] = load_custom_model(cfg['custom_model_path'])
+        _log(f"   ✅ Loaded custom genre model '{models['custom']['name']}' "
+             f"({len(models['custom']['classes'])} classes: {', '.join(models['custom']['classes'])})")
+
+    if cfg['enable_moods']:
+        mood_path = model_path(MOOD_MODEL_FILE, model_dir)
+        if os.path.isfile(mood_path):
+            models['mood'] = TensorflowPredict2D(
+                graphFilename=mood_path,
+                input="model/Placeholder",
+                output="model/Sigmoid"
+            )
+            with open(model_path(MOOD_METADATA_FILE, model_dir), 'r', encoding='utf-8') as f:
+                models['mood_labels'] = json.load(f)['classes']
+            _log(f"   ✅ Loaded {len(models['mood_labels'])} mood classes")
         else:
+            _log("   ⚠️  Mood model not found — continuing without mood analysis")
+
+    return models
+
+
+def analyze_audio(models, audio, cfg):
+    """Run all enabled predictions on a loaded audio buffer.
+
+    Args:
+        models: dict from load_analysis_models()
+        audio: mono 16kHz float32 numpy array
+        cfg: dict from Config.to_analysis_dict()
+
+    Returns:
+        results dict (genres/formatted_genres/moods/... as consumed by
+        TagWriter and the loggers)
+    """
+    results = {}
+
+    embeddings = None
+    if models.get('embedding') is not None:
+        embeddings = models['embedding'](audio)
+
+    if cfg['enable_genres']:
+        genres = []
+
+        # Built-in genre model (Discogs-400 head or MAEST-519)
+        activations = None
+        if models.get('maest') is not None:
+            predictions = models['maest'](audio)
+            predictions = np.reshape(predictions, (-1, np.shape(predictions)[-1]))
+            activations = np.mean(predictions, axis=0)
+        elif models.get('genre_head') is not None:
+            predictions = models['genre_head'](embeddings)
+            activations = np.mean(predictions, axis=0)
+
+        if activations is not None:
+            genre_labels = models['genre_labels']
+            top_n = cfg['top_n_genres']
+            top_indices = np.argsort(activations)[::-1][:top_n * 2]
+            for idx in top_indices:
+                if len(genres) >= top_n:
+                    break
+                if activations[idx] >= cfg['genre_threshold']:
+                    genres.append({
+                        'label': genre_labels[idx],
+                        'confidence': float(activations[idx])
+                    })
+
+            # If no genres pass threshold, take top 1 anyway
+            if not genres:
+                top_idx = int(np.argmax(activations))
+                genres.append({
+                    'label': genre_labels[top_idx],
+                    'confidence': float(activations[top_idx])
+                })
+
+            # Store all genre activations for logging
+            all_top = np.argsort(activations)[::-1][:10]
+            results['all_genres_debug'] = [
+                (genre_labels[idx], float(activations[idx])) for idx in all_top
+            ]
+
+        # Custom user-trained genres (Amapiano, Gqom, ...) — additive, ranked
+        # first because they are the most specific
+        if models.get('custom') is not None and embeddings is not None:
+            ranked = predict_custom_genres(models['custom'], embeddings)
+            results['all_custom_debug'] = ranked
+            best_label, best_prob = ranked[0]
+            if (best_label.lower() not in CUSTOM_IGNORE_CLASSES
+                    and best_prob >= cfg['custom_threshold']):
+                results['custom_genres'] = [{'label': best_label, 'confidence': float(best_prob)}]
+                genres.insert(0, results['custom_genres'][0])
+
+        kept, formatted = apply_genre_map(genres, cfg['genre_format'], cfg.get('genre_map'))
+        results['genres'] = kept
+        results['formatted_genres'] = formatted
+
+    if models.get('mood') is not None:
+        mood_predictions = models['mood'](embeddings)
+        mood_activations = np.mean(mood_predictions, axis=0)
+        mood_labels = models['mood_labels']
+
+        results['mood_debug_stats'] = (
+            float(np.max(mood_activations)),
+            float(np.mean(mood_activations)),
+        )
+
+        moods = []
+        for idx, activation in enumerate(mood_activations):
+            if activation >= cfg['mood_threshold']:
+                moods.append({
+                    'label': mood_labels[idx],
+                    'confidence': float(activation)
+                })
+        moods = sorted(moods, key=lambda x: x['confidence'], reverse=True)[:5]
+        results['moods'] = moods
+        results['formatted_moods'] = [format_mood_tag(m['label']) for m in moods]
+        results['all_moods_debug'] = sorted(
+            [(mood_labels[idx], float(mood_activations[idx]))
+             for idx in range(len(mood_activations))],
+            key=lambda x: x[1], reverse=True
+        )
+
+    return results
+
+
+def load_audio_for_analysis(filepath, max_audio_duration):
+    """Load a file as 16kHz mono and cap it to the configured duration"""
+    from essentia.standard import MonoLoader
+
+    audio = MonoLoader(
+        filename=str(filepath),
+        sampleRate=16000,
+        resampleQuality=1
+    )()
+    max_samples = int(max_audio_duration * 16000) if max_audio_duration != float('inf') else 0
+    if max_samples and len(audio) > max_samples:
+        audio = audio[:max_samples]
+    return audio
+
+
+class EssentiaAnalyzer:
+    """Analyze audio files with Essentia models (sequential mode)"""
+
+    def __init__(self, config, logger):
+        self.config = config
+        self.logger = logger
+        self.cfg = config.to_analysis_dict()
+
+        logger.log("\n🔄 Loading models...")
+
+        if not config.enable_genres:
             logger.log("   ⏭️  Genre analysis disabled by user")
-        
-        # Conditionally load mood model
-        self.mood_model = None
-        self.mood_labels = None
-        if config.enable_moods and os.path.exists(MOOD_MODEL):
-            logger.log("   Loading mood model...")
-            try:
-                self.mood_model = TensorflowPredict2D(
-                    graphFilename=MOOD_MODEL,
-                    input="model/Placeholder",
-                    output="model/Sigmoid"
-                )
-                with open(MOOD_METADATA, 'r') as f:
-                    metadata = json.load(f)
-                    self.mood_labels = metadata['classes']
-                logger.log(f"   ✅ Loaded {len(self.mood_labels)} mood classes")
-            except Exception as e:
-                logger.log(f"   ⚠️  Could not load mood model: {e}")
-                logger.log("      Continuing without mood analysis...")
-                self.mood_model = None
-        elif not config.enable_moods:
+        if not config.enable_moods:
             logger.log("   ⏭️  Mood analysis disabled by user")
-        else:
-            logger.log("   ⚠️  Mood model not found")
-        
+
+        self.models = load_analysis_models(MODEL_DIR, self.cfg, log=logger.log)
+
         logger.log("   ✅ Models loaded successfully!\n")
-    
+
     def analyze_file(self, filepath):
         """Analyze a single audio file"""
         try:
-            from essentia.standard import MonoLoader
-            
-            # Load audio (resampled to 16kHz, quality=1 is adequate for ML classification)
-            audio = MonoLoader(
-                filename=str(filepath),
-                sampleRate=16000,
-                resampleQuality=1
-            )()
-            
-            # Truncate to max duration — genre/mood classification doesn't need
-            # the full track and this dramatically speeds up long files
-            max_samples = int(self.config.max_audio_duration * 16000)
-            if len(audio) > max_samples:
-                audio = audio[:max_samples]
-            
-            # Get embeddings
-            embeddings = self.embedding_model(audio)
-            
-            results = {}
-            
-            # Predict genres (if model loaded)
-            if self.genre_model:
-                genre_predictions = self.genre_model(embeddings)
-                genre_activations = np.mean(genre_predictions, axis=0)
-                
-                # Get top genres with threshold
-                top_indices = np.argsort(genre_activations)[::-1][:self.config.top_n_genres * 2]
-                genres = []
-                for idx in top_indices:
-                    if len(genres) >= self.config.top_n_genres:
-                        break
-                    if genre_activations[idx] >= self.config.genre_threshold:
-                        genres.append({
-                            'label': self.genre_labels[idx],
-                            'confidence': float(genre_activations[idx])
-                        })
-                
-                # If no genres pass threshold, take top 1 anyway
-                if not genres:
-                    top_idx = np.argmax(genre_activations)
-                    genres.append({
-                        'label': self.genre_labels[top_idx],
-                        'confidence': float(genre_activations[top_idx])
-                    })
-                
-                results['genres'] = genres
-                
-                # Format genres for tag writing
-                results['formatted_genres'] = [
-                    format_genre_tag(g['label'], style=self.config.genre_format) 
-                    for g in genres
-                ]
-                
-                # Store all genre activations for logging
-                all_top_indices = np.argsort(genre_activations)[::-1][:10]
-                results['all_genres_debug'] = [
-                    (self.genre_labels[idx], float(genre_activations[idx])) 
-                    for idx in all_top_indices
-                ]
-            
-            # Predict moods (if model loaded)
-            if self.mood_model:
-                mood_predictions = self.mood_model(embeddings)
-                mood_activations = np.mean(mood_predictions, axis=0)
-                
-                # Log raw mood activation stats
-                max_mood = np.max(mood_activations)
-                mean_mood = np.mean(mood_activations)
-                
-                self.logger.log(f"     [MOOD DEBUG] Max: {max_mood:.4f}, Mean: {mean_mood:.4f}, Threshold: {self.config.mood_threshold:.4f}", console=False)
-                
-                moods = []
-                for idx, activation in enumerate(mood_activations):
-                    if activation >= self.config.mood_threshold:
-                        moods.append({
-                            'label': self.mood_labels[idx],
-                            'confidence': float(activation)
-                        })
-                
-                # Sort by confidence
-                moods = sorted(moods, key=lambda x: x['confidence'], reverse=True)
-                results['moods'] = moods[:5]  # Limit to top 5 moods
-                
-                # Format moods for tag writing
-                results['formatted_moods'] = [
-                    format_mood_tag(m['label']) 
-                    for m in results['moods']
-                ]
-                
-                # Store all mood activations for logging
-                results['all_moods_debug'] = sorted(
-                    [(self.mood_labels[idx], float(mood_activations[idx])) 
-                     for idx in range(len(mood_activations))],
-                    key=lambda x: x[1], reverse=True
+            audio = load_audio_for_analysis(filepath, self.config.max_audio_duration)
+            results = analyze_audio(self.models, audio, self.cfg)
+
+            if results.get('mood_debug_stats'):
+                max_mood, mean_mood = results['mood_debug_stats']
+                self.logger.log(
+                    f"     [MOOD DEBUG] Max: {max_mood:.4f}, Mean: {mean_mood:.4f}, "
+                    f"Threshold: {self.config.mood_threshold:.4f}",
+                    console=False
                 )
-                
-                self.logger.log(f"     [MOOD DEBUG] Found {len(moods)} moods above threshold", console=False)
-            
+
             return results
-            
+
         except Exception as e:
             self.logger.log(f"     ⚠️  Error analyzing: {e}")
             return None
@@ -814,7 +1108,7 @@ def has_existing_tags(filepath, enable_genres, enable_moods):
 _worker_models = None
 
 
-def _init_worker(model_dir, enable_genres, enable_moods):
+def _init_worker(model_dir, config_dict):
     """Initializer for each worker process — loads TF models once per worker."""
     global _worker_models
 
@@ -826,34 +1120,8 @@ def _init_worker(model_dir, enable_genres, enable_moods):
     import essentia as _ess
     _ess.log.warningActive = False
     _ess.log.infoActive = False
-    from essentia.standard import TensorflowPredictEffnetDiscogs, TensorflowPredict2D
 
-    _worker_models = {}
-
-    _worker_models['embedding'] = TensorflowPredictEffnetDiscogs(
-        graphFilename=f"{model_dir}/discogs-effnet-bs64-1.pb",
-        output="PartitionedCall:1"
-    )
-
-    if enable_genres:
-        _worker_models['genre'] = TensorflowPredict2D(
-            graphFilename=f"{model_dir}/genre_discogs400-discogs-effnet-1.pb",
-            input="serving_default_model_Placeholder",
-            output="PartitionedCall"
-        )
-        with open(f"{model_dir}/genre_discogs400-discogs-effnet-1.json", 'r') as f:
-            _worker_models['genre_labels'] = json.load(f)['classes']
-
-    if enable_moods:
-        mood_path = f"{model_dir}/mtg_jamendo_moodtheme-discogs-effnet-1.pb"
-        if os.path.exists(mood_path):
-            _worker_models['mood'] = TensorflowPredict2D(
-                graphFilename=mood_path,
-                input="model/Placeholder",
-                output="model/Sigmoid"
-            )
-            with open(f"{model_dir}/mtg_jamendo_moodtheme-discogs-effnet-1.json", 'r') as f:
-                _worker_models['mood_labels'] = json.load(f)['classes']
+    _worker_models = load_analysis_models(model_dir, config_dict)
 
 
 def _worker_process_file(args):
@@ -867,84 +1135,8 @@ def _worker_process_file(args):
             if has_existing_tags(filepath, config_dict['enable_genres'], config_dict['enable_moods']):
                 return {'filepath': filepath_str, 'status': 'skipped'}
 
-        from essentia.standard import MonoLoader
-
-        audio = MonoLoader(
-            filename=filepath_str,
-            sampleRate=16000,
-            resampleQuality=1
-        )()
-
-        # Truncate to max duration
-        max_samples = int(config_dict['max_audio_duration'] * 16000)
-        if len(audio) > max_samples:
-            audio = audio[:max_samples]
-
-        embeddings = _worker_models['embedding'](audio)
-
-        results = {}
-
-        # Genre prediction
-        if 'genre' in _worker_models:
-            genre_predictions = _worker_models['genre'](embeddings)
-            genre_activations = np.mean(genre_predictions, axis=0)
-            genre_labels = _worker_models['genre_labels']
-            top_n = config_dict['top_n_genres']
-            threshold = config_dict['genre_threshold']
-            genre_format = config_dict['genre_format']
-
-            k = min(top_n * 2, len(genre_activations))
-            top_indices = np.argpartition(genre_activations, -k)[-k:]
-            top_indices = top_indices[np.argsort(genre_activations[top_indices])[::-1]]
-
-            genres = []
-            for idx in top_indices:
-                if len(genres) >= top_n:
-                    break
-                if genre_activations[idx] >= threshold:
-                    genres.append({
-                        'label': genre_labels[idx],
-                        'confidence': float(genre_activations[idx])
-                    })
-
-            if not genres:
-                top_idx = int(np.argmax(genre_activations))
-                genres.append({
-                    'label': genre_labels[top_idx],
-                    'confidence': float(genre_activations[top_idx])
-                })
-
-            results['genres'] = genres
-            results['formatted_genres'] = [
-                format_genre_tag(g['label'], style=genre_format) for g in genres
-            ]
-            all_top = np.argsort(genre_activations)[::-1][:10]
-            results['all_genres_debug'] = [
-                (genre_labels[idx], float(genre_activations[idx])) for idx in all_top
-            ]
-
-        # Mood prediction
-        if 'mood' in _worker_models:
-            mood_predictions = _worker_models['mood'](embeddings)
-            mood_activations = np.mean(mood_predictions, axis=0)
-            mood_labels = _worker_models['mood_labels']
-            mood_threshold = config_dict['mood_threshold']
-
-            moods = []
-            for idx, activation in enumerate(mood_activations):
-                if activation >= mood_threshold:
-                    moods.append({
-                        'label': mood_labels[idx],
-                        'confidence': float(activation)
-                    })
-            moods = sorted(moods, key=lambda x: x['confidence'], reverse=True)[:5]
-            results['moods'] = moods
-            results['formatted_moods'] = [format_mood_tag(m['label']) for m in moods]
-            results['all_moods_debug'] = sorted(
-                [(mood_labels[idx], float(mood_activations[idx]))
-                 for idx in range(len(mood_activations))],
-                key=lambda x: x[1], reverse=True
-            )
+        audio = load_audio_for_analysis(filepath_str, config_dict['max_audio_duration'])
+        results = analyze_audio(_worker_models, audio, config_dict)
 
         return {'filepath': filepath_str, 'status': 'success', 'results': results}
 
@@ -977,6 +1169,9 @@ def scan_library(root_path, analyzer, tag_writer, config, logger):
 def _log_file_results(results, config, logger):
     """Log analysis results for a single file to console and log file."""
     if config.enable_genres:
+        if results.get('custom_genres'):
+            custom_list = [f"{g['label']} ({g['confidence']:.1%})" for g in results['custom_genres']]
+            logger.log(f"     🎯 Custom: {', '.join(custom_list)}")
         if results.get('genres'):
             genre_list = [f"{g['label']} ({g['confidence']:.1%})" for g in results['genres']]
             logger.log(f"     🎸 Raw: {', '.join(genre_list)}")
@@ -1054,20 +1249,10 @@ def _scan_parallel(audio_files, root, tag_writer, config, logger):
     """Process files using a multiprocessing pool for parallel analysis."""
     num_workers = min(config.workers, len(audio_files))
     logger.log(f"⚡ Using {num_workers} parallel workers\n")
+    if config.genre_backend == 'maest' and num_workers > 2:
+        logger.log("   ⚠️  The MAEST model is large — each worker needs ~2GB RAM.\n")
 
-    config_dict = {
-        'enable_genres': config.enable_genres,
-        'enable_moods': config.enable_moods,
-        'top_n_genres': config.top_n_genres,
-        'genre_threshold': config.genre_threshold,
-        'mood_threshold': config.mood_threshold,
-        'genre_format': config.genre_format,
-        'overwrite_existing': config.overwrite_existing,
-        'dry_run': config.dry_run,
-        'write_confidence_tags': config.write_confidence_tags,
-        'verbose': config.verbose,
-        'max_audio_duration': config.max_audio_duration,
-    }
+    config_dict = config.to_analysis_dict()
 
     args_list = [(str(f), config_dict) for f in audio_files]
 
@@ -1080,7 +1265,7 @@ def _scan_parallel(audio_files, root, tag_writer, config, logger):
     with ctx.Pool(
         processes=num_workers,
         initializer=_init_worker,
-        initargs=(MODEL_DIR, config.enable_genres, config.enable_moods)
+        initargs=(MODEL_DIR, config_dict)
     ) as pool:
         try:
             for result in pool.imap_unordered(_worker_process_file, args_list):
@@ -1545,6 +1730,45 @@ def configure_settings():
     
     # Genre settings (only if genres enabled)
     if config.enable_genres:
+        # Genre model backend
+        print("\n" + "─" * 70)
+        print("🧠 GENRE MODEL")
+        print("   Which ML model to use for genre classification:")
+        print("   • 1 = Standard — Discogs-EffNet (fast, 400 genres)")
+        print("   • 2 = MAEST — newer transformer model (519 genres, higher accuracy,")
+        print("         ~10x slower on CPU, needs a one-time 332MB download)")
+        print("         Extra styles include: Footwork, UK Funky, Ghettotech, Glitch Hop,")
+        print("         Kwaito, Trap, Favela Funk, Baltimore Club, Witch House ...")
+        while True:
+            backend_choice = get_int_input("Genre model", default=1, min_val=1, max_val=2)
+            backend = 'effnet' if backend_choice == 1 else 'maest'
+            spec = GENRE_BACKENDS[backend]
+            if os.path.isfile(model_path(spec['genre_model'])):
+                config.genre_backend = backend
+                break
+            print(f"   ❌ Model file not found: {model_path(spec['genre_model'])}")
+            print(f"      Download it first with: bash download_models.sh"
+                  f"{' --maest' if backend == 'maest' else ''}")
+            print("      Or pick the other model.")
+
+        # Custom user-trained genre model (Amapiano, Gqom, Afro House, ...)
+        default_custom = os.path.join(MODEL_DIR, CUSTOM_MODEL_DEFAULT_PREFIX)
+        if resolve_custom_model_path(default_custom):
+            print("\n" + "─" * 70)
+            print("🎯 CUSTOM GENRE MODEL")
+            print(f"   Found a custom genre model at {default_custom}.json")
+            try:
+                with open(default_custom + '.json', 'r', encoding='utf-8') as f:
+                    custom_classes = json.load(f).get('classes', [])
+                print(f"   Genres: {', '.join(custom_classes)}")
+            except (json.JSONDecodeError, IOError):
+                pass
+            if get_yes_no("Use it to tag your custom genres?", default=True):
+                config.custom_model_path = default_custom
+                config.custom_only = get_yes_no(
+                    "Tag ONLY custom genres (skip the built-in genre model)?", default=False
+                )
+
         print("\n" + "─" * 70)
         print("🎸 GENRE SETTINGS")
         print("   How many genre tags to write per song")
@@ -1579,6 +1803,17 @@ def configure_settings():
             4: 'raw'
         }
         config.genre_format = format_map[format_choice]
+
+        # Genre alias/hide map (auto-used when present)
+        map_file = os.path.join(MODEL_DIR, GENRE_MAP_DEFAULT_FILE)
+        if os.path.isfile(map_file):
+            try:
+                config.genre_map = load_genre_map(map_file)
+                print(f"\n   🗺️  Using genre map {map_file} "
+                      f"({len(config.genre_map['aliases'])} aliases, "
+                      f"{len(config.genre_map['hide'])} hidden)")
+            except (json.JSONDecodeError, IOError, ValueError) as e:
+                print(f"\n   ⚠️  Ignoring invalid genre map {map_file}: {e}")
     
     # Mood settings (only if moods enabled)
     if config.enable_moods:
@@ -1618,13 +1853,18 @@ def configure_settings():
     # Parallel processing
     cpu_count = os.cpu_count() or 2
     default_workers = max(1, cpu_count // 2)
+    if config.genre_backend == 'maest':
+        # MAEST is a ~332MB model; each worker loads its own copy (~2GB RAM)
+        default_workers = min(2, default_workers)
     print("\n" + "─" * 70)
     print("⚡ PARALLEL PROCESSING")
     print(f"   CPU cores detected: {cpu_count}")
     print(f"   Using multiple workers speeds up large library scans")
     print(f"   • 1 = Sequential (one file at a time)")
-    print(f"   • {default_workers} = Recommended (half of CPU cores)")
+    print(f"   • {default_workers} = Recommended")
     print(f"   • {cpu_count} = Maximum (all cores, high memory usage)")
+    if config.genre_backend == 'maest':
+        print("   ⚠️  MAEST needs ~2GB RAM per worker — keep this low")
     config.workers = get_int_input("Number of workers", default=default_workers, min_val=1, max_val=cpu_count)
     
     return config
@@ -1655,6 +1895,13 @@ def display_config_summary(config, music_path):
     
     if config.enable_genres:
         print(f"\n🎸 Genre Settings:")
+        print(f"   • Genre model: {GENRE_BACKENDS[config.genre_backend]['label']}")
+        if config.custom_model_path:
+            mode = "custom genres only" if config.custom_only else "added to model genres"
+            print(f"   • Custom genre model: {config.custom_model_path} ({mode})")
+        if config.genre_map:
+            print(f"   • Genre map: {len(config.genre_map['aliases'])} aliases, "
+                  f"{len(config.genre_map['hide'])} hidden")
         print(f"   • Number of genres: {config.top_n_genres}")
         print(f"   • Confidence threshold: {config.genre_threshold:.2%}")
         print(f"   • Format style: {config.genre_format}")
@@ -1709,9 +1956,15 @@ Examples:
   
   # Moods only (no genre tagging)
   python tag_music.py /path/to/music --auto --no-genres
-  
+
   # Genres only (no mood tagging)
   python tag_music.py /path/to/music --auto --no-moods
+
+  # Use the bigger/newer MAEST model (519 genres, higher accuracy)
+  python tag_music.py /path/to/music --auto --model maest
+
+  # Add your own trained genres (Amapiano, Gqom, ...) on top of the model
+  python tag_music.py /path/to/music --auto --custom-model ~/essentia_models/custom_genres
   
   # Watch a specific file (for file watcher integration)
   python tag_music.py /path/to/song.flac --auto --single-file
@@ -1770,7 +2023,53 @@ Genre format styles:
         default='parent_child',
         help='Genre tag format style (default: parent_child)'
     )
-    
+
+    parser.add_argument(
+        '--model', '-m',
+        choices=sorted(GENRE_BACKENDS.keys()),
+        default=DEFAULT_BACKEND,
+        help="Genre model backend: 'effnet' = Discogs-EffNet, fast, 400 genres (default); "
+             "'maest' = MAEST-30s transformer, 519 genres incl. Footwork/UK Funky/Kwaito/"
+             "Trap/Favela Funk..., higher accuracy but ~10x slower "
+             "(download first: bash download_models.sh --maest)"
+    )
+
+    parser.add_argument(
+        '--custom-model',
+        type=str,
+        default=None,
+        metavar='PREFIX',
+        help='Use a custom genre model trained with train_custom_genres.py '
+             '(path to the model files, with or without .json/.npz extension). '
+             f'Default: auto-detected at <model-dir>/{CUSTOM_MODEL_DEFAULT_PREFIX} if present; '
+             "pass 'none' to disable auto-detection"
+    )
+
+    parser.add_argument(
+        '--custom-threshold',
+        type=float,
+        default=50.0,
+        metavar='PCT',
+        help='Min confidence (percent) to write a custom genre tag (default: 50)'
+    )
+
+    parser.add_argument(
+        '--custom-only',
+        action='store_true',
+        help='Write only custom genre tags; skip the built-in genre model entirely'
+    )
+
+    parser.add_argument(
+        '--genre-map',
+        type=str,
+        default=None,
+        metavar='FILE',
+        help='JSON file with genre aliases/hidden genres to remap model labels '
+             'to your own vocabulary (see genre_map.example.json). '
+             f'Default: auto-detected at <model-dir>/{GENRE_MAP_DEFAULT_FILE} if present; '
+             "pass 'none' to disable auto-detection"
+    )
+
     # Analysis mode settings
     parser.add_argument(
         '--no-genres',
@@ -1878,8 +2177,68 @@ def config_from_args(args):
     config.overwrite_existing = args.overwrite
     config.verbose = not args.quiet
     config.genre_format = args.genre_format
-    config.workers = args.workers if args.workers > 0 else max(1, (os.cpu_count() or 2) // 2)
+    config.genre_backend = args.model
     config.max_audio_duration = args.max_duration if args.max_duration > 0 else float('inf')
+
+    # Fail fast with a clear message if the chosen genre model isn't downloaded
+    if config.enable_genres and not args.custom_only:
+        spec = GENRE_BACKENDS[config.genre_backend]
+        genre_model_file = model_path(spec['genre_model'])
+        if not os.path.isfile(genre_model_file):
+            hint = '--maest' if config.genre_backend == 'maest' else ''
+            print(f"❌ Error: Genre model for '--model {config.genre_backend}' not found:")
+            print(f"   {genre_model_file}")
+            print(f"   Download it with: bash download_models.sh {hint}".rstrip())
+            sys.exit(1)
+
+    if args.workers > 0:
+        config.workers = args.workers
+    else:
+        config.workers = max(1, (os.cpu_count() or 2) // 2)
+        if config.genre_backend == 'maest':
+            # MAEST needs ~2GB RAM per worker — keep the automatic default low
+            config.workers = min(2, config.workers)
+
+    # Custom genre model: explicit path, or auto-detect at the default location
+    if args.custom_model and args.custom_model.lower() == 'none':
+        config.custom_model_path = None
+    elif args.custom_model:
+        if not resolve_custom_model_path(args.custom_model):
+            print(f"❌ Error: Custom genre model not found: {args.custom_model}")
+            print("   Expected <prefix>.json and <prefix>.npz (train with train_custom_genres.py)")
+            sys.exit(1)
+        config.custom_model_path = os.path.expanduser(args.custom_model)
+    else:
+        default_custom = os.path.join(MODEL_DIR, CUSTOM_MODEL_DEFAULT_PREFIX)
+        if resolve_custom_model_path(default_custom):
+            config.custom_model_path = default_custom
+
+    config.custom_threshold = args.custom_threshold / 100.0
+    config.custom_only = args.custom_only
+    if config.custom_only and not config.custom_model_path:
+        print("❌ Error: --custom-only requires a custom genre model")
+        print("   Train one with train_custom_genres.py or pass --custom-model")
+        sys.exit(1)
+
+    # Genre alias/hide map: explicit file, or auto-detect at the default location
+    genre_map_file = None
+    if args.genre_map and args.genre_map.lower() == 'none':
+        genre_map_file = None
+    elif args.genre_map:
+        genre_map_file = os.path.expanduser(args.genre_map)
+        if not os.path.isfile(genre_map_file):
+            print(f"❌ Error: Genre map file not found: {genre_map_file}")
+            sys.exit(1)
+    else:
+        candidate = os.path.join(MODEL_DIR, GENRE_MAP_DEFAULT_FILE)
+        if os.path.isfile(candidate):
+            genre_map_file = candidate
+    if genre_map_file:
+        try:
+            config.genre_map = load_genre_map(genre_map_file)
+        except (json.JSONDecodeError, IOError, ValueError) as e:
+            print(f"❌ Error: Could not load genre map {genre_map_file}: {e}")
+            sys.exit(1)
     
     # Handle library path
     if args.library:
@@ -1951,7 +2310,12 @@ def main():
     """Main entry point"""
     args = parse_arguments()
     logger = None
-    
+
+    # Update model directory if specified (applies to both modes)
+    global MODEL_DIR
+    if args.model_dir:
+        MODEL_DIR = os.path.expanduser(args.model_dir)
+
     # Check if we should run in automated mode
     if args.auto or args.single_file:
         # Automated/CLI mode
@@ -1959,19 +2323,9 @@ def main():
             print("❌ Error: Path is required in automated mode")
             print("   Use: python tag_music.py /path/to/music --auto")
             sys.exit(1)
-        
+
         music_path = os.path.expanduser(args.path)
-        
-        # Update model directory if specified
-        global MODEL_DIR, EMBEDDING_MODEL, GENRE_MODEL, GENRE_METADATA, MOOD_MODEL, MOOD_METADATA
-        if args.model_dir:
-            MODEL_DIR = os.path.expanduser(args.model_dir)
-            EMBEDDING_MODEL = f"{MODEL_DIR}/discogs-effnet-bs64-1.pb"
-            GENRE_MODEL = f"{MODEL_DIR}/genre_discogs400-discogs-effnet-1.pb"
-            GENRE_METADATA = f"{MODEL_DIR}/genre_discogs400-discogs-effnet-1.json"
-            MOOD_MODEL = f"{MODEL_DIR}/mtg_jamendo_moodtheme-discogs-effnet-1.pb"
-            MOOD_METADATA = f"{MODEL_DIR}/mtg_jamendo_moodtheme-discogs-effnet-1.json"
-        
+
         config = config_from_args(args)
         
         try:
@@ -1983,7 +2337,12 @@ def main():
             logger.log(f"🎸 Essentia Tagger [{mode_str}]")
             logger.log(f"   Path: {music_path}")
             if config.enable_genres:
-                logger.log(f"   Genres: {config.top_n_genres} (threshold: {config.genre_threshold:.1%})")
+                logger.log(f"   Genres: {config.top_n_genres} (threshold: {config.genre_threshold:.1%}, "
+                           f"model: {config.genre_backend})")
+                if config.custom_model_path:
+                    mode = "custom only" if config.custom_only else "additive"
+                    logger.log(f"   Custom genres: {config.custom_model_path} "
+                               f"({mode}, threshold: {config.custom_threshold:.0%})")
             if config.enable_moods:
                 logger.log(f"   Moods: enabled (threshold: {config.mood_threshold:.2%})")
             if config.workers > 1 and not args.single_file:
