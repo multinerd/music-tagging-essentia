@@ -1,10 +1,10 @@
 # Fork review and integration notes
 
-The local `integration` branch starts at [priyeshj12, a30d354](https://github.com/priyeshj12/Essentia-to-Metadata/commit/a30d35440a0645d69aac0f46c48590b52a6cba5e). That branch includes [WB2024, fe6b094](https://github.com/WB2024/Essentia-to-Metadata/commit/fe6b094) and the MAEST and custom classifier work. It keeps the upstream history and avoids adopting a second set of metadata, scanner and Docker defaults.
+The first integration commit, tagged `v1.0.1`, builds on [priyeshj12, a30d354](https://github.com/priyeshj12/Essentia-to-Metadata/commit/a30d35440a0645d69aac0f46c48590b52a6cba5e). That branch includes [WB2024, fe6b094](https://github.com/WB2024/Essentia-to-Metadata/commit/fe6b094) and the MAEST and custom classifier work. It keeps the upstream history and avoids adopting a second set of metadata, scanner and Docker defaults.
 
 ## Reviewed forks
 
-The review covered 19 public forks and 27 fork branch tips. This is a snapshot. Several feature branches differ from their repository's default branch. The selected features share a common implementation here. The bundle includes the base history and integration commit, without merging unrelated branch histories.
+The review covered 19 public forks and 27 fork branch tips. This is a snapshot. Several feature branches differ from their repository's default branch. The selected features share a common implementation here. The history preserves the base commits and records the selected features in one integration commit.
 
 | Group | Source and relevant tip | Decision |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ The D4 fork changed several configuration initializers. These integration settin
 
 Additional operating choices are read-only media in Compose, database-only results, one analysis worker and four scan threads. No automatic changes are made to Lidarr or Navidrome.
 
-## Validation scope
+## Validation recorded for the initial integration
 
 Manual checks used generated audio and video samples. All 27 built-in analyses ran on CPU with unlimited duration. The bundled TensorFlow runtime warned about an unknown MAEST graph attribute (`grad_x`) and continued with all 519 outputs. This checks execution and shapes. Accuracy and thresholds still need evaluation against familiar music.
 

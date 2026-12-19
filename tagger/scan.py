@@ -182,6 +182,7 @@ def run_once(cfg, store, pool, revs, policy, roots):
             raise RuntimeError(json.dumps(errors))
         fields, evidence = classify(data, cfg)
         handled = store.handled(path, aid)
+        # Write tags in main process (safe, sequential I/O)
         changes, actions = tags.apply(path, sig, aid, fields, evidence, handled, cfg)
         if changes and not cfg.dry_run:
             totals["written"] += 1

@@ -67,6 +67,8 @@ def model(root, name, custom):
     schema = info["schema"]
     output = next(x["name"] for x in schema["outputs"] if x.get("output_purpose") == "predictions")
     if name == "maest":
+        # lastPatchMode='repeat' keeps tracks shorter than the 30s patch
+        # size analyzable (discard mode errors out on them)
         predictor = es.TensorflowPredictMAEST(
             graphFilename=graph, output=output, lastPatchMode="repeat"
         )
@@ -105,6 +107,7 @@ def analyze(path, names, root, seconds, custom, pooled=None, maest_seconds=0):
     def signal(rate):
         return audio.load(path, rate, seconds)
 
+    # EffNet embeddings feed moods, the EffNet genre head and custom models.
     @cache
     def frames():
         data = model(root, "embedding", custom)(signal(16000))

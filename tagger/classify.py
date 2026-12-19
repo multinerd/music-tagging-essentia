@@ -12,6 +12,8 @@ FIELDS = {
     "mtt": "TAGS_MTT",
     "gender": "VOICE_GENDER",
 }
+# Custom-model classes with these names are treated as a negative/background
+# class and never written as tags.
 BACKGROUND = {"other", "_other", "none", "background"}
 
 
@@ -47,6 +49,7 @@ def genre_map(path):
 
 def genre_values(raw, style, mapping):
     aliases, hide = mapping
+    # Split on triple dash
     parent, _, child = raw.partition("---")
     parent, child = parent.strip(), child.strip()
     full = f"{parent} - {child}" if child else parent
@@ -91,6 +94,8 @@ def classify(values, cfg):
                 }
             )
 
+    # Custom user-trained genres (Amapiano, Gqom, ...) are additive and ranked
+    # first because they are the most specific.
     for name in dict.fromkeys(("custom", cfg.primary, "maest", "genre_discogs400")):
         if name not in values:
             continue

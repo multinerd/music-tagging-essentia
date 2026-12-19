@@ -127,14 +127,17 @@ def main():
     catalog.ensure(args.model_dir, ["embedding"])
     store = Store(args.data_dir.expanduser() / "analysis.sqlite3")
     try:
+        # Extract features
         x, y, classes = training_data(args, store)
     finally:
         store.close()
+    # Split by track (all labels for the same audio stay on the same side)
     train = split(y, args.val_fraction, args.seed)
     mean = x[train].mean(axis=0)
     std = x[train].std(axis=0)
     std[std < 1e-6] = 1
     z = (x - mean) / std
+    # Train
     weights, bias = fit(z[train], y[train], args.iters, args.l2)
     metrics = {}
     if (~train).any():
@@ -161,6 +164,7 @@ def main():
         "validation_tracks": int((~train).sum()),
         "validation": metrics,
     }
+    # Save
     output.parent.mkdir(parents=True, exist_ok=True)
     np.savez(str(output) + ".npz", W=weights, b=bias, feat_mean=mean, feat_std=std)
     Path(str(output) + ".json").write_text(

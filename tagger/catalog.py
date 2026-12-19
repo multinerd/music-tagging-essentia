@@ -10,7 +10,10 @@ from shutil import copyfileobj
 from urllib.request import urlopen
 
 REGISTRY = json.loads(Path(__file__).with_name("models.json").read_text())
+# Model directory (overridable with --model-dir)
 MODEL_DIR = Path(os.getenv("MODEL_DIR", "~/essentia_models")).expanduser()
+# Supported audio file extensions and video containers.
+# Tag writing uses an appropriate writer for each supported format.
 AUDIO_EXTENSIONS = {
     ".flac",
     ".mp3",

@@ -1,4 +1,151 @@
-# Running alongside Lidarr, MusicBrainz Picard and Navidrome
+# Essentia Music Tagger - Picard Automation Setup Guide
+
+Set up Essentia to analyze music automatically when MusicBrainz Picard saves files to your library. Start with external results, then choose any fields you want written.
+
+## Overview
+
+1. **Picard** saves or moves files to a music directory. A Docker path such as `/storage/Media/Audio/Music/Sources/Clean` may correspond to a different host path.
+2. **The watcher** checks the destination using polling or local filesystem events. It waits for changed files to settle.
+3. **Essentia** checks each requested model, saves results to SQLite and optionally fills selected metadata fields.
+
+Use either the [Compose watcher](README.md#cpu-mode) or the native service below. Run one watcher per data directory. Point it at the final destination, outside any staging or download area.
+
+## Prerequisites
+
+- A Linux server with systemd, such as OpenMediaVault 7 on x86-64.
+- MusicBrainz Picard configured to save to a known folder. For a Docker deployment, identify the host side of its music mount.
+- SSH and administrator access to install the native service.
+- Local storage for SQLite, model files and logs. A NAS or CIFS mount can hold the music.
+
+## Step-by-Step Setup
+
+Run the installation commands as root from the repository root on your server. The example uses a dedicated `essentia` account. Adjust these paths to match the server.
+
+### Step 1 — Install System Dependencies
+
+```bash
+apt update
+apt install -y python3 python3-pip python3-venv ffmpeg mkvtoolnix inotify-tools libgomp1
+```
+
+Use a Python version with compatible wheels for the pinned packages. The CPU container uses Python 3.12.
+
+### Step 2 — Create the Tagger Directory
+
+Create the account once if it does not already exist. Give it read access to the music tree and traversal access to the parent directories.
+
+```bash
+id essentia || useradd --system --user-group --home-dir /var/lib/essentia-tagger --shell /usr/sbin/nologin essentia
+install -d /opt/essentia-tagger
+install -d -o essentia -g essentia /var/lib/essentia-tagger /var/lib/essentia-tagger/models
+```
+
+### Step 3 — Copy the Scripts
+
+Use the same checkout for the scripts, model manifest and service. Copy the Python package as a directory so the manifest stays next to the model loader.
+
+```bash
+cp -R tagger /opt/essentia-tagger/
+install -m 0644 tag_music.py docker-entrypoint.py requirements.txt /opt/essentia-tagger/
+install -m 0755 essentia_watcher.sh /opt/essentia-tagger/
+install -m 0644 essentia-tagger.service /etc/systemd/system/
+```
+
+### Step 4 — Create Python Virtual Environment
+
+```bash
+cd /opt/essentia-tagger
+python3 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: -r requirements.txt
+.venv/bin/python tag_music.py --help
+```
+
+### Step 5 — Download Essentia Models
+
+Run the downloader under the service account. Change `default` to `all` for the full collection, or use selected model IDs from [MODELS.md](MODELS.md).
+
+```bash
+runuser -u essentia -- .venv/bin/python tag_music.py --model-dir /var/lib/essentia-tagger/models --download default
+runuser -u essentia -- .venv/bin/python tag_music.py --model-dir /var/lib/essentia-tagger/models --list-models
+```
+
+The downloader verifies both files in each pair. Keep the same model directory in the service configuration.
+
+### Step 6 — Configure the Service
+
+Create or edit `/etc/default/essentia-tagger`. Substitute the actual host folder for `/music`. This example selects the three default models and leaves the library untouched.
+
+```ini
+WATCH_DIR=/music
+WATCH_MODE=poll
+POLL_INTERVAL=300
+SETTLE_SECONDS=20
+SCAN_JOBS=4
+WORKERS=1
+DATA_DIR=/var/lib/essentia-tagger
+MODEL_DIR=/var/lib/essentia-tagger/models
+MODELS=default
+GENRES=3
+MOODS=5
+GENRE_FORMAT=parent_child
+GENRE_THRESHOLD=15
+MOOD_THRESHOLD=0.5
+MAX_DURATION=300
+MAEST_DURATION=0
+WRITE_MODE=none
+```
+
+For a local Linux directory you can choose `WATCH_MODE=inotify`. If a mount must be available before startup, add an appropriate `RequiresMountsFor=` entry in the unit's `[Unit]` section. Use a systemd drop-in for site-specific settings.
+
+### Step 7 — Check the Setup
+
+With the service stopped, replace the file path below with a real song. A preview can initialize the database and log, while leaving predictions and media unchanged.
+
+```bash
+runuser -u essentia -- .venv/bin/python tag_music.py "/music/Artist/Album/Song.flac" --auto --single-file --model-dir /var/lib/essentia-tagger/models --data-dir /var/lib/essentia-tagger --write missing --fields MOOD --dry-run
+```
+
+Verify the proposed fields and check the failure count. Omit the write and preview options for a database-only scan with the default native environment. A direct CLI command does not load the systemd environment file.
+
+### Step 8 — Enable and Start the Service
+
+```bash
+systemctl daemon-reload
+systemctl enable essentia-tagger
+systemctl start essentia-tagger
+systemctl status essentia-tagger
+```
+
+### Step 9 — Verify It's Working
+
+```bash
+journalctl -u essentia-tagger -f
+```
+
+Save a track in Picard. Look for the host path in the log after the polling and settling intervals. Existing files are included at startup. `waiting` means a change has yet to settle. `cached` indicates that the saved model results were available. With `WRITE_MODE=none`, `wrote=nothing` is expected.
+
+## Configuration Reference
+
+### Genre Format Styles
+
+| Style | Example Output |
+|-------|----------------|
+| `parent_child` | "Rock - Alternative Rock" |
+| `child_parent` | "Alternative Rock - Rock" |
+| `child_only` | "Alternative Rock" |
+| `raw` | "Rock---Alternative Rock" |
+| `split` | Two values, `Rock` and `Alternative Rock` |
+
+### Threshold Guidelines
+
+| Selection | Inclusive | Starting point | Selective |
+| --- | --- | --- | --- |
+| Genre | 5–10% | 15% | 25–35% |
+| Mood/theme | 0.1–0.5% | 0.5–1% | 3% or more |
+
+### Command Line Arguments for tag_music.py
+
+Use `python tag_music.py --help` in the activated environment or see the [CLI reference](README.md#cli-arguments-reference). The watcher takes `MODELS` and `WRITE_FIELDS` as space-separated lists. For example, `MODELS="default key percival"` selects the default predictions, musical key and Percival BPM.
 
 ## Who owns each tag?
 
@@ -65,4 +212,115 @@ python tag_music.py /music --auto --watch poll --poll-interval 300 --settle 20 -
 - **Workers** use the same engine for single and multiprocess operation. One parent writes SQLite and tags. `--workers 0` selects up to four workers, or two for MAEST. Each loads separate model instances. Start with one worker for GPU or constrained memory.
 - **Logs** are kept at `DATA_DIR/logs/tagger.log` with four rotated copies. `--quiet` suppresses informational console output. `--dry-run` can create logs and initialize the database schema but saves no predictions, exports or tag changes.
 
-For systemd, edit `essentia-tagger.service` to match your service account, paths and virtual environment. Install the models as that account under the configured model directory. The example unit uses `/opt/essentia-tagger/essentia_watcher.sh` and optional overrides from `/etc/default/essentia-tagger`. Set `WATCH_DIR` to Picard's or Lidarr's final destination.
+## Troubleshooting
+
+### Tagger Keeps Re-Processing Files in a Loop
+
+Check the path, selected analyses and data directory. A watcher revisits changed files and retries failures. A completed file with an unchanged signature and the same settings should be skipped. Keep a stable mount path and retain `analysis.sqlite3`. Review the `failures` and `handled` tables using [DATA.md](DATA.md). Avoid competing writers.
+
+### Script Shows "Unknown option" Errors
+
+Check the installed CLI and the unit together. Watcher settings belong in `/etc/default/essentia-tagger`. For a one-off refresh, stop the watcher first and use `--refresh-models` with the relevant selected model.
+
+### Service Won't Start
+
+```bash
+systemctl status essentia-tagger --no-pager
+journalctl -u essentia-tagger -n 100 --no-pager
+systemctl cat essentia-tagger
+ls -l /opt/essentia-tagger/.venv/bin/python
+runuser -u essentia -- ls /var/lib/essentia-tagger/models
+```
+
+Check that the unit, environment file and virtual environment agree. A lock error can indicate another scan or watcher using the same state. Stop the overlapping process and keep SQLite on a local filesystem. Leave `scan.lock` and all SQLite companion files in place.
+
+### Files Not Being Detected
+
+Confirm the service account can list and read the actual Picard destination. Check the host mount, file extensions and any symbolic links. If inotify misses remote changes or hits watch limits, select polling. Long imports may need a longer `SETTLE_SECONDS`.
+
+### Essentia Errors
+
+Verify the installation with `.venv/bin/python -c "import essentia.standard"` from `/opt/essentia-tagger`. Run the downloader for the same models and directory as the service. Inspect the per-file error for unsupported metadata containers, ownership problems or insufficient disk space.
+
+### High CPU Usage
+
+Start with `WORKERS=1`. Limit the model list or set `MAEST_DURATION=30` to sample a centered portion when MAEST is selected. For a systemd CPU limit, use `systemctl edit essentia-tagger` and set the following values.
+
+```ini
+[Service]
+CPUQuota=50%
+```
+
+## Managing the Service
+
+```bash
+# Start the service
+systemctl start essentia-tagger
+
+# Stop the service
+systemctl stop essentia-tagger
+
+# Restart after config changes
+systemctl restart essentia-tagger
+
+# Check status
+systemctl status essentia-tagger
+
+# View logs
+journalctl -u essentia-tagger -f
+
+# Disable auto-start
+systemctl disable essentia-tagger
+```
+
+## Changing Settings On-the-Fly
+
+Edit `/etc/default/essentia-tagger` and restart the service. For example, use `GENRES=4` and `GENRE_THRESHOLD=20` to allow up to four qualifying predictions per genre model. Changing a threshold reuses stored scores. Reload systemd when the unit itself changes.
+
+```bash
+systemctl daemon-reload
+systemctl restart essentia-tagger
+```
+
+## View Logs
+
+```bash
+journalctl -u essentia-tagger -f
+tail -f /var/lib/essentia-tagger/logs/tagger.log
+```
+
+## File Structure
+
+| Path | Purpose |
+| --- | --- |
+| `/opt/essentia-tagger` | Application files and virtual environment |
+| `/etc/systemd/system/essentia-tagger.service` | Installed service definition |
+| `/etc/default/essentia-tagger` | Site-specific environment |
+| `/var/lib/essentia-tagger/models` | Model pairs and optional genre map |
+| `/var/lib/essentia-tagger/analysis.sqlite3` | Results, identities, pending files and field history |
+| `/var/lib/essentia-tagger/logs` | Rotating scanner log |
+| `/var/lib/essentia-tagger/exports` | Optional external predictions and vectors |
+
+## Workflow Summary
+
+1. Load, match and save music in Picard.
+2. Picard moves it to the final destination. The watcher waits for a stable file.
+3. Essentia reuses existing predictions and runs any missing analyses.
+4. Review results in SQLite or exports. If writes are enabled, reload the files in Picard or rescan the album in your music player.
+
+## Quick Reference Card
+
+```bash
+systemctl status essentia-tagger
+journalctl -u essentia-tagger -f
+systemctl restart essentia-tagger
+```
+
+For a manual directory scan, stop the watcher first. Adjust the music path and model options as needed. Restart the watcher after reviewing the command's exit status and logs.
+
+```bash
+systemctl stop essentia-tagger
+cd /opt/essentia-tagger
+runuser -u essentia -- .venv/bin/python tag_music.py /music --auto --model-dir /var/lib/essentia-tagger/models --data-dir /var/lib/essentia-tagger --write none
+systemctl start essentia-tagger
+```

@@ -3,6 +3,8 @@
 
 import os
 
+# Limit TF threading per worker to avoid oversubscription.
+# Essentia imports are deferred until after the thread settings are configured.
 for key, value in (
     ("TF_CPP_MIN_LOG_LEVEL", "2"),
     ("TF_NUM_INTEROP_THREADS", "1"),
@@ -142,9 +144,13 @@ def parser():
 
 def choose(cfg):
     models = catalog.expand(cfg.models or catalog.BASE)
+    # Selectable genre model backends.
+    # - effnet: Discogs-EffNet embeddings + Discogs-400 classification head.
+    # - maest: MAEST-30s transformer trained on the Discogs23 dataset (519 styles).
     if cfg.model:
         models = [m for m in models if m not in ("maest", "genre_discogs400")]
         models.append("maest" if cfg.model == "maest" else "genre_discogs400")
+    # Custom genre model: explicit path, or auto-detect at the default location
     custom = cfg.custom_model
     prefix = cfg.model_dir / "custom_genres"
     if custom and custom != "none":
@@ -183,8 +189,10 @@ def choose(cfg):
     cfg.primary = "genre_discogs400" if "genre_discogs400" in models else "maest"
     if cfg.bpm_primary not in models:
         cfg.bpm_primary = "tempocnn" if "tempocnn" in models else "percival"
+    # Each MAEST worker loads its own copy. Keep the automatic default low.
     if not cfg.workers:
         cfg.workers = min(2 if "maest" in models else 4, max(1, (os.cpu_count() or 2) // 2))
+    # Genre alias/hide map: explicit file, or auto-detect at the default location
     default_map = cfg.model_dir / "genre_map.json"
     path = (
         None
@@ -202,6 +210,7 @@ def choose(cfg):
 
 def paths(cfg):
     paths = list(cfg.paths)
+    # Persistent settings file for storing the default library path
     bookmark = cfg.data_dir / "library.txt"
     if cfg.library:
         lib = cfg.library.expanduser().resolve()
@@ -330,8 +339,10 @@ def main():
         ]
     ):
         raise ValueError("Thresholds must be percentages from 0 to 100")
+    # Fail fast with a clear message if a selected model is missing.
     if not cfg.cached_only:
         catalog.ensure(cfg.model_dir, cfg.selected)
+    # Set up log file
     cfg.log_dir.mkdir(parents=True, exist_ok=True)
     console = logging.StreamHandler()
     console.setLevel(logging.WARNING if cfg.quiet else logging.INFO)

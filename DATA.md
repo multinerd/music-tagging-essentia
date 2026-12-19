@@ -65,7 +65,7 @@ python tag_music.py /music/track.flac --models embedding --embedding-out /analys
 
 Exports go to `DATA_DIR/exports` or the supplied `--export-dir`. File names use a hash of the absolute source path to avoid song-name collisions. Another export of the same path replaces the corresponding files in that destination. Choose a different external directory to preserve a previous comparison.
 
-JSON includes the path, audio ID, model revisions, raw track-level predictions, proposed fields and evidence. Proposed values can differ from retained file tags. TXT lists the model results in readable form. NPY contains the pooled vector in NumPy format. No export is required to search similar music.
+JSON includes the path, audio ID, model revisions, duration settings, raw track-level predictions, proposed fields and evidence. With both tempo estimates available, JSON and TXT also include the BPM ratio and agreement status. Proposed values can differ from retained file tags. TXT lists the model results in readable form. NPY contains the pooled vector in NumPy format. No export is required to search similar music.
 
 ## Similar tracks and a future Navidrome plugin
 
@@ -88,4 +88,4 @@ A generator needs a compatible conditioning interface. [MusicGen-Style](https://
 
 ### Targeted refresh
 
-`--refresh-models percival` recomputes that selected model while reusing other selected cached results. The Percival implementation revision automatically excludes previous Percival results from current lookups; historical rows remain intact. Scan and watcher processes sharing a data directory use an advisory `scan.lock` file. Do not remove it while a process is running.
+`--refresh-models percival` recomputes that selected model while reusing other selected cached results. The Percival implementation revision automatically excludes previous Percival results from current lookups. Historical rows remain intact. Scan and watcher processes sharing a data directory use an advisory `scan.lock` file. Do not remove it while a process is running.
