@@ -1,0 +1,13 @@
+**
+!LICENSE
+!src/
+src/**
+!src/requirements.txt
+!src/*.py
+!src/tagger/
+src/tagger/**
+!src/tagger/*.py
+!src/tagger/models.json
+!config/
+config/**
+!config/genre_map.example.json

@@ -8,11 +8,10 @@ Type=simple
 User=essentia
 WorkingDirectory=/opt/essentia-tagger
 StateDirectory=essentia-tagger
-Environment="VENV_PATH=/opt/essentia-tagger/.venv"
 Environment="WATCH_DIR=/music" "WATCH_MODE=poll" "WRITE_MODE=none"
 Environment="DATA_DIR=/var/lib/essentia-tagger" "MODEL_DIR=/var/lib/essentia-tagger/models"
 EnvironmentFile=-/etc/default/essentia-tagger
-ExecStart=/opt/essentia-tagger/essentia_watcher.sh
+ExecStart=/opt/essentia-tagger/.venv/bin/python /opt/essentia-tagger/src/entrypoint.py watch
 Restart=on-failure
 RestartSec=20
 

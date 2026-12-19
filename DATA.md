@@ -59,8 +59,8 @@ SELECT path, field, action, last_seen FROM handled ORDER BY updated DESC LIMIT 2
 ## Exporting complete predictions
 
 ```bash
-python tag_music.py /music --models default --cached-only --export json txt npy
-python tag_music.py /music/track.flac --models embedding --embedding-out /analysis/track.npy
+python src/tag_music.py /music --models default --cached-only --export json txt npy
+python src/tag_music.py /music/track.flac --models embedding --embedding-out /analysis/track.npy
 ```
 
 Exports go to `DATA_DIR/exports` or the supplied `--export-dir`. File names use a hash of the absolute source path to avoid song-name collisions. Another export of the same path replaces the corresponding files in that destination. Choose a different external directory to preserve a previous comparison.
@@ -70,8 +70,8 @@ JSON includes the path, audio ID, model revisions, duration settings, raw track-
 ## Similar tracks and a future Navidrome plugin
 
 ```bash
-python tag_music.py /music --models embedding
-python tag_music.py --similar /music/track.flac --limit 15
+python src/tag_music.py /music --models embedding
+python src/tag_music.py --similar /music/track.flac --limit 15
 ```
 
 Use the same `--data-dir`, track path, package and `--max-duration` setting for both commands. Results are ranked by cosine similarity and include one existing path per other audio ID. This is an exact scan over the stored vectors. Scores measure relative similarity. They cannot measure the percentage of identical audio.

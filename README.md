@@ -72,9 +72,9 @@ Start in the root of your working copy. For a container install, skip to the Doc
 ```bash
 sudo apt-get install ffmpeg mkvtoolnix inotify-tools python3-venv libgomp1
 python3 -m venv .venv
-.venv/bin/python -m pip install --only-binary=:all: -r requirements.txt
-.venv/bin/python tag_music.py --list-models
-.venv/bin/python tag_music.py --download default
+.venv/bin/python -m pip install --only-binary=:all: -r src/requirements.txt
+.venv/bin/python src/tag_music.py --list-models
+.venv/bin/python src/tag_music.py --download default
 ```
 
 Activate the environment for the following native commands. In Fish use `source .venv/bin/activate.fish`. In Bash use `source .venv/bin/activate`.
@@ -84,13 +84,13 @@ Native commands use `MODEL_DIR` (default `~/essentia_models`) and `DATA_DIR` (de
 ### First Run
 
 ```bash
-python tag_music.py
+python src/tag_music.py
 ```
 
 Select your music directory, models and write mode. Accept the initial preview to inspect the results. To save predictions without changing media, choose `none` and answer `n` at the preview prompt. For the same database-only scan from the command line, run
 
 ```bash
-python tag_music.py /path/to/music --auto --key --bpm percival --genre-format split
+python src/tag_music.py /path/to/music --auto --key --bpm percival --genre-format split
 ```
 
 ---
@@ -99,30 +99,32 @@ python tag_music.py /path/to/music --auto --key --bpm percival --genre-format sp
 
 ### CPU mode
 
-Start with a small folder of representative music. In a fresh checkout, choose one template for your local `.env`. The default template uses three analyses. The optional `.env.evaluation.example` selects every built-in analysis, both tempo estimators, split genres and unlimited duration. Keep an existing `.env` when upgrading.
+Run these commands from the repository root. `--project-directory .` keeps the local `.env`, `music`, `models` and `data` paths relative to that root. The Compose file and templates live under `docker/`. You can check the resolved configuration with `docker compose --project-directory . -f docker/docker-compose.yml --profile cpu config` after creating `.env`.
+
+Start with a small folder of representative music. In a fresh checkout, choose one template for your local `.env`. The default template uses three analyses. The optional `docker/.env.evaluation.example` selects every built-in analysis, both tempo estimators, split genres and unlimited duration. Keep an existing `.env` when upgrading.
 
 ```bash
-cp -n .env.example .env
+cp -n docker/.env.example .env
 mkdir -p music models data
 id
 ```
 
-The following commands assume the default template. For the evaluation template, download `all` before the first scan.
+The following commands assume the default template. For the evaluation template, copy `docker/.env.evaluation.example` instead and use `--download all` before the first scan.
 
 Set `MUSIC_DIR` in `.env` to the folder to scan, or put sample copies in `./music`. Set `PUID` and `PGID` to the IDs that can read your files and write to `./models` and `./data`. Keep `DATA_PATH` on local disk, even if the music is on a NAS. Leave `MUSIC_ACCESS=ro` and `WRITE_MODE=none` for the first scan.
 
 ```bash
-./docker-image.sh build cpu
-docker compose run --rm essentia-tagger --download default
-docker compose run --rm essentia-tagger scan
+./docker/docker-image.sh build cpu
+docker compose --project-directory . -f docker/docker-compose.yml run --rm essentia-tagger --download default
+docker compose --project-directory . -f docker/docker-compose.yml run --rm essentia-tagger scan
 ```
 
 The default run saves Discogs EffNet embeddings, genre predictions and mood/theme predictions. Check `data/logs/tagger.log` and `data/analysis.sqlite3`. No per-song files are created unless you request exports. To compare the full catalog on the sample folder, run
 
 ```bash
-docker compose run --rm essentia-tagger --download all
-docker compose run --rm essentia-tagger scan --models all --genre-format split --export json txt npy
-docker compose run --rm essentia-tagger --similar "/music/Artist/Album/Song.flac" --limit 10
+docker compose --project-directory . -f docker/docker-compose.yml run --rm essentia-tagger --download all
+docker compose --project-directory . -f docker/docker-compose.yml run --rm essentia-tagger scan --models all --genre-format split --export json txt npy
+docker compose --project-directory . -f docker/docker-compose.yml run --rm essentia-tagger --similar "/music/Artist/Album/Song.flac" --limit 10
 ```
 
 Use the actual container path of one of the analyzed songs for the last command. The full download is about 378 MiB. All inference runs locally. Only explicit model downloads contact the [Essentia model server](https://essentia.upf.edu/models.html). Rebuilds reuse the mounted models and database.
@@ -130,15 +132,15 @@ Use the actual container path of one of the analyzed songs for the last command.
 To preview which native fields could be filled using the default cached results, run
 
 ```bash
-docker compose run --rm essentia-tagger scan --cached-only --write missing --fields MOOD --dry-run
+docker compose --project-directory . -f docker/docker-compose.yml run --rm essentia-tagger scan --cached-only --write missing --fields MOOD --dry-run
 ```
 
 To monitor after the initial scan, set `MODELS` to the groups or IDs you want to keep running, then start one service.
 
 ```bash
-docker compose --profile cpu up -d
-docker compose logs -f essentia-tagger
-docker compose --profile cpu down
+docker compose --project-directory . -f docker/docker-compose.yml --profile cpu up -d
+docker compose --project-directory . -f docker/docker-compose.yml --profile cpu logs -f essentia-tagger
+docker compose --project-directory . -f docker/docker-compose.yml --profile cpu down
 ```
 
 Exit the log viewer with Ctrl+C. The last command stops the watcher. Keep one scan or watcher per data directory. The `scan` and `watch` presets read analysis settings from the environment. Direct commands such as `--similar` take CLI options, so add `--max-duration 0` when querying a full-length evaluation scan.
@@ -146,7 +148,7 @@ Exit the log viewer with Ctrl+C. The last command stops the watcher. Keep one sc
 To process a single track with explicit settings, use its path inside the container.
 
 ```bash
-docker compose run --rm essentia-tagger /music/song.flac --auto --single-file --write none
+docker compose --project-directory . -f docker/docker-compose.yml run --rm essentia-tagger /music/song.flac --auto --single-file --write none
 ```
 
 ### GPU mode (NVIDIA)
@@ -154,9 +156,9 @@ docker compose run --rm essentia-tagger /music/song.flac --auto --single-file --
 The GPU image uses CUDA 11.8 and cuDNN 8. Install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) and verify device use on your host. Use the CPU profile for Intel integrated graphics.
 
 ```bash
-./docker-image.sh build gpu
-docker compose run --rm essentia-tagger-gpu --download default
-docker compose run --rm essentia-tagger-gpu scan
+./docker/docker-image.sh build gpu
+docker compose --project-directory . -f docker/docker-compose.yml run --rm essentia-tagger-gpu --download default
+docker compose --project-directory . -f docker/docker-compose.yml run --rm essentia-tagger-gpu scan
 ```
 
 Use `--profile gpu` for the GPU watcher.
@@ -166,12 +168,12 @@ Use `--profile gpu` for the GPU watcher.
 Choose a repository in your Docker Hub namespace. Replace `both` with `cpu` or `gpu` for one image. Only the explicit push command publishes images.
 
 ```bash
-./docker-image.sh build both yourname/essentia-to-metadata 1.0.5
+./docker/docker-image.sh build both yourname/essentia-to-metadata 1.0.6
 docker login
-./docker-image.sh push both yourname/essentia-to-metadata 1.0.5
+./docker/docker-image.sh push both yourname/essentia-to-metadata 1.0.6
 ```
 
-For those examples, configure the deployment host with `DOCKERHUB_IMAGE=yourname/essentia-to-metadata` and `IMAGE_VERSION=1.0.5`. The service selects `1.0.5-cpu` or `1.0.5-gpu`. Run `docker compose --profile cpu pull` before starting the CPU service. Optional push flags are `PUSH_LATEST=1` for floating flavor tags and `SIGN_IMAGES=1` for digest signing with a configured Cosign installation. The image helper reads its arguments directly. Compose reads `.env`.
+For those examples, configure the deployment host with `DOCKERHUB_IMAGE=yourname/essentia-to-metadata` and `IMAGE_VERSION=1.0.6`. The service selects `1.0.6-cpu` or `1.0.6-gpu`. Run `docker compose --project-directory . -f docker/docker-compose.yml --profile cpu pull` before starting the CPU service. Optional push flags are `PUSH_LATEST=1` for floating flavor tags and `SIGN_IMAGES=1` for digest signing with a configured Cosign installation. The image helper reads its arguments directly. Compose reads `.env`.
 
 ---
 
@@ -181,13 +183,13 @@ Place paths before list options such as `--models`. Use `--auto` for unattended 
 
 ```bash
 # Basic automated mode
-python tag_music.py /path/to/music --auto
+python src/tag_music.py /path/to/music --auto
 
 # Process a single file (e.g., from a file watcher)
-python tag_music.py /path/to/song.flac --auto --single-file
+python src/tag_music.py /path/to/song.flac --auto --single-file
 
 # Custom settings
-python tag_music.py /path/to/music --auto \
+python src/tag_music.py /path/to/music --auto \
     --genres 4 \
     --genre-threshold 20 \
     --mood-threshold 1 \
@@ -195,14 +197,14 @@ python tag_music.py /path/to/music --auto \
     --write missing --fields GENRE MOOD --dry-run
 
 # Dry run for testing
-python tag_music.py /path/to/music --auto --dry-run
+python src/tag_music.py /path/to/music --auto --dry-run
 ```
 
 For large batches, pass a newline-delimited or NUL-delimited list generated outside the library.
 
 ```bash
 find /path/to/music -type f -iname '*.flac' -print0 > /tmp/essentia-paths.list
-python tag_music.py --file-list /tmp/essentia-paths.list --workers 2 --auto
+python src/tag_music.py --file-list /tmp/essentia-paths.list --workers 2 --auto
 ```
 
 Use paths as seen by the running process. The CLI returns nonzero if any input, requested analysis, export or tag edit fails in a one-shot scan. Check the per-path error and retry after resolving it.
@@ -245,7 +247,7 @@ Use paths as seen by the running process. The CLI returns nonzero if any input, 
 | `--export FORMAT ...` | - | `json`, `txt` and/or `npy` | off |
 | `--watch MODE` | - | `poll` or `inotify` | off |
 
-Use `python tag_music.py --help` for all options. `--library /path/to/library` saves the root in `DATA_DIR/library.txt` and scans it. `--list-models` shows the inventory. `--download all` verifies or retrieves all 25 model pairs.
+Use `python src/tag_music.py --help` for all options. `--library /path/to/library` saves the root in `DATA_DIR/library.txt` and scans it. `--list-models` shows the inventory. `--download all` verifies or retrieves all 25 model pairs.
 
 ---
 
@@ -262,9 +264,9 @@ Use `--model effnet` or `--model maest` to select one Discogs backend. To compar
 MAEST covers all 400 Discogs styles in the EffNet head and 119 more. Additional examples include Footwork, UK Funky, Ghettotech, Glitch Hop, Kwaito, Favela Funk, Bachata, Bhangra and Gamelan. Both Discogs classifiers include Hip Hop Trap.
 
 ```bash
-python tag_music.py --download default maest mtg_jamendo_genre
-python tag_music.py /path/to/music --auto --model maest
-python tag_music.py /path/to/music --models default maest mtg_jamendo_genre --genre-format split
+python src/tag_music.py --download default maest mtg_jamendo_genre
+python src/tag_music.py /path/to/music --auto --model maest
+python src/tag_music.py /path/to/music --models default maest mtg_jamendo_genre --genre-format split
 ```
 
 Start with one worker for MAEST. Each analysis process loads its own copy.
@@ -276,9 +278,9 @@ Start with one worker for MAEST. Each analysis process loads its own copy.
 Train a classifier from your own crates. Make one folder per genre, for example `training/Amapiano`, `training/Gqom`, `training/Afro House` and `training/3 Step`. Aim for at least 20 representative tracks per genre. Put a varied sample of unrelated music in `training/Other` for negative examples. Background labels never become tags.
 
 ```bash
-python tag_music.py --download embedding
-python train_custom_genres.py /path/to/training
-python tag_music.py /path/to/music --auto
+python src/tag_music.py --download embedding
+python src/train_custom_genres.py /path/to/training
+python src/tag_music.py /path/to/music --auto
 ```
 
 The trainer reuses Discogs-EffNet vectors, groups identical audio and learns a classifier per label. One track can have several labels. Check the validation counts for each genre and listen to unfamiliar artists before writing tags. Custom results that pass the cutoff appear first in `GENRE`, followed by the primary model's results.
@@ -287,14 +289,14 @@ The native CLI detects `custom_genres.json` and `custom_genres.npz` in the model
 
 ```bash
 # Use custom genres alongside the default mood analysis
-python tag_music.py /path/to/music --auto --custom-only
+python src/tag_music.py /path/to/music --auto --custom-only
 
 # Stricter threshold, custom model stored elsewhere
-python tag_music.py /path/to/music --auto \
+python src/tag_music.py /path/to/music --auto \
     --custom-model ~/models/dj_genres --custom-threshold 70
 
 # Ignore an auto-detected custom model for this run
-python tag_music.py /path/to/music --auto --custom-model none
+python src/tag_music.py /path/to/music --auto --custom-model none
 ```
 
 **DJ tip** — Export genre playlists to separate folders and point the trainer at their parent directory. Retrain when you refine your crates.
@@ -319,9 +321,11 @@ Rename model labels to *your* vocabulary and hide labels you never want, with a 
 ```
 
 - Keys match raw or formatted labels, ignoring case. Raw aliases take precedence. Aliased duplicates merge into one value.
-- Copy `genre_map.example.json` to `~/essentia_models/genre_map.json` for automatic detection, or pass `--genre-map /path/to/map.json`. Compose uses `/models/genre_map.json`.
+- Copy [config/genre_map.example.json](config/genre_map.example.json) to `~/essentia_models/genre_map.json` for automatic detection, or pass `--genre-map /path/to/map.json`. Compose uses `/models/genre_map.json`.
 - With `split` a full-label alias replaces the child. The parent can have a separate alias. For other formats a full-label alias replaces the whole value.
 - Use `--genre-map none` to disable mapping. Built-in display normalization can still apply. The JSON export retains the original labels.
+
+The optional map is designed for `--genre-format split`. It includes all 519 MAEST labels, covering all 400 EffNet styles, and starts with an empty `hide` list. Jamendo's 87 labels are listed separately as a reference. `GENRE_JAMENDO` uses built-in formatting. To keep the default formatting for an individual style, remove its full-label alias.
 
 For a compact display in a DJ browser, try `--genre-format child_only --genres 2`. Reload tags after a write.
 
@@ -341,7 +345,7 @@ See **[PICARD_AUTOMATION_SETUP.md](PICARD_AUTOMATION_SETUP.md)** for the systemd
 
 #### Default Library Path
 
-Run `python tag_music.py` in a terminal. Accept the displayed path, type a directory, or press `b` and Enter to open the browser. The default is the current directory until you save a library path with `--library`. Keep the data and export directories outside your music tree.
+Run `python src/tag_music.py` in a terminal. Accept the displayed path, type a directory, or press `b` and Enter to open the browser. The default is the current directory until you save a library path with `--library`. Keep the data and export directories outside your music tree.
 
 #### Interactive Folder Browser
 
@@ -378,7 +382,7 @@ For Discogs genres, start at **15%**. A **25%** threshold usually returns fewer 
 After a default scan you can compare different settings without recalculating scores.
 
 ```bash
-python tag_music.py /path/to/music --cached-only --genre-format split --moods 5 --mood-threshold 2 --dry-run
+python src/tag_music.py /path/to/music --cached-only --genre-format split --moods 5 --mood-threshold 2 --dry-run
 ```
 
 ### Tag Formatting Examples
@@ -417,8 +421,8 @@ Look for `DATA_DIR/logs/tagger.log` or choose `--log-dir`. The program keeps fou
 ### SQLite, exports and similar tracks
 
 ```bash
-python tag_music.py /path/to/music --models default --export json txt npy
-python tag_music.py --similar /path/to/music/song.flac --limit 10
+python src/tag_music.py /path/to/music --models default --export json txt npy
+python src/tag_music.py --similar /path/to/music/song.flac --limit 10
 ```
 
 Use the same duration and data directory as the original analysis. JSON includes proposed fields, scores and model revisions. TXT lists results. NPY stores the mean embedding. These files go under `DATA_DIR/exports` unless you select another external directory. [DATA.md](DATA.md) includes SQL examples, backups and a Navidrome similarity workflow.
@@ -461,7 +465,7 @@ With `--bpm both`, `BPM` defaults to TempoCNN. `BPM_TEMPOCNN` and `BPM_PERCIVAL`
 
 ### Model loading errors
 
-Use `python tag_music.py --list-models` to check presence, then `python tag_music.py --download default` or `--download all` to verify and replace missing or incorrect files. Check `MODEL_DIR` for both the graph and its matching JSON.
+Use `python src/tag_music.py --list-models` to check presence, then `python src/tag_music.py --download default` or `--download all` to verify and replace missing or incorrect files. Check `MODEL_DIR` for both the graph and its matching JSON.
 
 ### No moods above threshold
 
@@ -566,6 +570,18 @@ git remote add upstream https://github.com/priyeshj12/Essentia-to-Metadata.git
 ```
 
 You can add your own fork as `origin` when ready. The release also includes patches for an existing clone. Choose one import method.
+
+## Project layout
+
+| Path | Contents |
+| --- | --- |
+| [src/](src/) | Native CLI, custom trainer, shared scan and watch entry point, Python dependencies |
+| [src/tagger/](src/tagger/) | Analysis, scanning, storage, metadata writers and pinned model manifest |
+| [config/](config/) | Optional genre map |
+| [docker/](docker/) | Compose profiles, environment examples, CPU and GPU recipes, build and push helper |
+| [systemd/](systemd/) | Native Linux service unit |
+
+Keep `.env` and runtime directories outside version control. In a separate checkout use a separate data directory, even if the music mount is shared read-only.
 
 ## 📋 Changelog
 

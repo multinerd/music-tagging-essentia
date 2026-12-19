@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build locally. Publishing is always explicit.
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 action=${1:-build}
 flavor=${2:-cpu}
 image=${3:-essentia-to-metadata}
@@ -16,8 +16,8 @@ if [[ "$action" == push && ( "$image" != */* || "$version" == local ) ]]; then
 fi
 for target in cpu gpu; do
     [[ "$flavor" == both || "$target" == "$flavor" ]] || continue
-    recipe=Dockerfile
-    [[ "$target" == cpu ]] || recipe=Dockerfile.gpu
+    recipe=docker/Dockerfile
+    [[ "$target" == cpu ]] || recipe=docker/Dockerfile.gpu
     ref="$image:$version-$target"
     if [[ "$action" == build ]]; then
         docker build --platform linux/amd64 --file "$recipe" --tag "$ref" \

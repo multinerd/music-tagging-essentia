@@ -19,3 +19,92 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+-----------------------------------------------------------------------
+External models and runtime notices
+-----------------------------------------------------------------------
+
+The MIT terms above cover the project's own code. Model weights and
+third-party software have their own terms. The source and Docker build
+do not embed pretrained weights. The downloader gets the model files
+separately. See src/tagger/models.json for the exact source URLs and
+SHA-256 digests of every .pb graph and .json metadata file.
+
+Essentia and Essentia TensorFlow
+  Music Technology Group (MTG), Universitat Pompeu Fabra (UPF)
+  GNU Affero General Public License v3 (AGPL-3.0)
+  https://essentia.upf.edu/licensing_information.html
+  https://www.gnu.org/licenses/agpl-3.0.html
+
+  The built-in key and percival analyses use Essentia's KeyExtractor
+  and PercivalBpmEstimator. They require no additional model download.
+
+Pretrained models and label vocabularies
+  Music Technology Group, Universitat Pompeu Fabra
+  UPF's model directory credits Universitat Pompeu Fabra, 2019-2021.
+  https://essentia.upf.edu/models.html
+  https://essentia.upf.edu/models/LICENSE
+  https://essentia.upf.edu/licensing_information.html
+
+  MTG lists its pretrained models under Creative Commons Attribution-
+  NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0). The
+  licensing page also offers proprietary terms on request.
+  https://creativecommons.org/licenses/by-nc-sa/4.0/
+  https://www.upf.edu/web/mtg/contact
+
+  The model directory's LICENSE has conflicting wording. Its heading
+  says NoDerivatives, while its legal-code link points to BY-NC-SA 4.0.
+  Consult UPF for clarification before distributing adaptations or
+  relying on either interpretation. Retain all applicable notices.
+  The optional genre map draws the raw class names from the three
+  genre metadata files and supplies editable display labels.
+
+  Model IDs and file stems follow. The credit groups use the author
+  field in each downloaded metadata file.
+
+  Pablo Alonso (MTG / UPF)
+    danceability              danceability-discogs-effnet-1
+    embedding                 discogs-effnet-bs64-1
+    gender                    gender-discogs-effnet-1
+    genre_discogs400          genre_discogs400-discogs-effnet-1
+    maest                     discogs-maest-30s-pw-519l-2
+    mood_acoustic             mood_acoustic-discogs-effnet-1
+    mood_aggressive           mood_aggressive-discogs-effnet-1
+    mood_electronic           mood_electronic-discogs-effnet-1
+    mood_happy                mood_happy-discogs-effnet-1
+    mood_party                mood_party-discogs-effnet-1
+    mood_relaxed              mood_relaxed-discogs-effnet-1
+    mood_sad                  mood_sad-discogs-effnet-1
+    mtg_jamendo_genre         mtg_jamendo_genre-discogs-effnet-1
+    mtg_jamendo_instrument    mtg_jamendo_instrument-discogs-effnet-1
+    mtg_jamendo_moodtheme     mtg_jamendo_moodtheme-discogs-effnet-1
+    mtg_jamendo_top50tags     mtg_jamendo_top50tags-discogs-effnet-1
+    mtt                       mtt-discogs-effnet-1
+    tempocnn                  deepsquare-k16-3
+    timbre                    timbre-discogs-effnet-1
+    tonal_atonal              tonal_atonal-discogs-effnet-1
+    voice_instrumental        voice_instrumental-discogs-effnet-1
+
+  Xavier Lizarraga (MTG / UPF)
+    approachability_2c        approachability_2c-discogs-effnet-1
+    approachability_3c        approachability_3c-discogs-effnet-1
+    engagement_2c             engagement_2c-discogs-effnet-1
+    engagement_3c             engagement_3c-discogs-effnet-1
+
+TempoCNN provenance
+  The Essentia deepsquare-k16-3 distribution is listed above. UPF's
+  model notice also credits the underlying TempoCNN work by Hendrik
+  Schreiber under AGPL-3.0. See that upstream project and its license.
+  https://github.com/hendriks73/tempo-cnn
+  https://github.com/hendriks73/tempo-cnn/blob/master/LICENSE
+
+User-trained classifiers
+  The optional custom model is produced locally from training audio
+  and Discogs-EffNet features. No trained custom weights are supplied.
+  Check the rights for your recordings, inputs and models separately
+  before distributing trained artifacts.
+
+Image distribution
+  Container builds install other software including FFmpeg, MKVToolNix,
+  Mutagen and their dependencies. Review the licenses, notices and
+  source obligations of the versions in the image before redistribution.

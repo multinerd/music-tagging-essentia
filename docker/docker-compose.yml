@@ -10,8 +10,10 @@ x-settings: &settings
   #   GENRE_THRESHOLD: 15
   #   MOOD_THRESHOLD: 0.5
   #   MAX_DURATION: 300
+  #   MAEST_DURATION: 0
   #   WORKERS: 1
   #   BPM: percival
+  #   BPM_PRIMARY: tempocnn
   #   GENRE_MAP: /models/genre_map.json
   #   WRITE_MODE: none
   #   WRITE_FIELDS: MOOD BPM INITIALKEY

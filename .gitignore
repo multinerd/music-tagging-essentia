@@ -14,7 +14,7 @@ ENV/
 essentia_models/
 *.pb
 *.json
-!genre_map.example.json
+!config/genre_map.example.json
 
 # Logs
 *.log
@@ -35,7 +35,7 @@ test/
 tmp/
 
 # Local runtime data
-!tagger/models.json
+!src/tagger/models.json
 .env
 models/
 data/

@@ -19,7 +19,7 @@ Use either the [Compose watcher](README.md#cpu-mode) or the native service below
 
 ## Step-by-Step Setup
 
-Run the installation commands as root from the repository root on your server. The example uses a dedicated `essentia` account. Adjust these paths to match the server.
+Run the installation commands as root from the repository root on your server. Run the optional Docker commands from the checkout root as a user with Docker access. The example uses a dedicated `essentia` account. Adjust these paths to match the server.
 
 ### Step 1 — Install System Dependencies
 
@@ -45,19 +45,19 @@ install -d -o essentia -g essentia /var/lib/essentia-tagger /var/lib/essentia-ta
 Use the same checkout for the scripts, model manifest and service. Copy the Python package as a directory so the manifest stays next to the model loader.
 
 ```bash
-cp -R tagger /opt/essentia-tagger/
-install -m 0644 tag_music.py docker-entrypoint.py requirements.txt /opt/essentia-tagger/
-install -m 0755 essentia_watcher.sh /opt/essentia-tagger/
-install -m 0644 essentia-tagger.service /etc/systemd/system/
+cp -R src /opt/essentia-tagger/
+install -m 0644 systemd/essentia-tagger.service /etc/systemd/system/
 ```
+
+The service starts `src/entrypoint.py watch` with the virtual environment directly. If you use another interpreter path, update `ExecStart` in a service override. Both the service and Docker use the same Python entry point.
 
 ### Step 4 — Create Python Virtual Environment
 
 ```bash
 cd /opt/essentia-tagger
 python3 -m venv .venv
-.venv/bin/python -m pip install --only-binary=:all: -r requirements.txt
-.venv/bin/python tag_music.py --help
+.venv/bin/python -m pip install --only-binary=:all: -r src/requirements.txt
+.venv/bin/python src/tag_music.py --help
 ```
 
 ### Step 5 — Download Essentia Models
@@ -65,8 +65,8 @@ python3 -m venv .venv
 Run the downloader under the service account. Change `default` to `all` for the full collection, or use selected model IDs from [MODELS.md](MODELS.md).
 
 ```bash
-runuser -u essentia -- .venv/bin/python tag_music.py --model-dir /var/lib/essentia-tagger/models --download default
-runuser -u essentia -- .venv/bin/python tag_music.py --model-dir /var/lib/essentia-tagger/models --list-models
+runuser -u essentia -- .venv/bin/python src/tag_music.py --model-dir /var/lib/essentia-tagger/models --download default
+runuser -u essentia -- .venv/bin/python src/tag_music.py --model-dir /var/lib/essentia-tagger/models --list-models
 ```
 
 The downloader verifies both files in each pair. Keep the same model directory in the service configuration.
@@ -102,7 +102,7 @@ For a local Linux directory you can choose `WATCH_MODE=inotify`. If a mount must
 With the service stopped, replace the file path below with a real song. A preview can initialize the database and log, while leaving predictions and media unchanged.
 
 ```bash
-runuser -u essentia -- .venv/bin/python tag_music.py "/music/Artist/Album/Song.flac" --auto --single-file --model-dir /var/lib/essentia-tagger/models --data-dir /var/lib/essentia-tagger --write missing --fields MOOD --dry-run
+runuser -u essentia -- .venv/bin/python src/tag_music.py "/music/Artist/Album/Song.flac" --auto --single-file --model-dir /var/lib/essentia-tagger/models --data-dir /var/lib/essentia-tagger --write missing --fields MOOD --dry-run
 ```
 
 Verify the proposed fields and check the failure count. Omit the write and preview options for a database-only scan with the default native environment. A direct CLI command does not load the systemd environment file.
@@ -143,9 +143,9 @@ Save a track in Picard. Look for the host path in the log after the polling and 
 | Genre | 5–10% | 15% | 25–35% |
 | Mood/theme | 0.1–0.5% | 0.5–1% | 3% or more |
 
-### Command Line Arguments for tag_music.py
+### Command Line Arguments for src/tag_music.py
 
-Use `python tag_music.py --help` in the activated environment or see the [CLI reference](README.md#cli-arguments-reference). The watcher takes `MODELS` and `WRITE_FIELDS` as space-separated lists. For example, `MODELS="default key percival"` selects the default predictions, musical key and Percival BPM.
+Use `python src/tag_music.py --help` in the activated environment or see the [CLI reference](README.md#cli-arguments-reference). The watcher takes `MODELS` and `WRITE_FIELDS` as space-separated lists. For example, `MODELS="default key percival"` selects the default predictions, musical key and Percival BPM.
 
 ## Who owns each tag?
 
@@ -157,16 +157,16 @@ Use `WRITE_MODE=none` with `MUSIC_ACCESS=ro` for a Lidarr-managed library that o
 | `missing` | Fill each absent native or model-specific field once. Keep populated fields intact. |
 | `custom` | Use the same fill-once rule in a separate namespace, for example `ESSENTIA_PREDICTED_GENRE`. These custom fields may require client-specific mapping. |
 
-For a native mood trial, use copies in a disposable folder. Check the proposed values with the library still mounted read-only.
+For a native mood trial with Compose, run the commands from the checkout root with copies in a disposable folder. Check the proposed values with the library still mounted read-only.
 
 ```bash
-docker compose run --rm essentia-tagger scan --write missing --fields MOOD --dry-run
+docker compose --project-directory . -f docker/docker-compose.yml run --rm essentia-tagger scan --write missing --fields MOOD --dry-run
 ```
 
 To actually write the trial, point `MUSIC_DIR` at those copies and set `MUSIC_ACCESS=rw`. For a one-shot edit keep the background watcher stopped and run
 
 ```bash
-docker compose run --rm essentia-tagger scan --write missing --fields MOOD
+docker compose --project-directory . -f docker/docker-compose.yml run --rm essentia-tagger scan --write missing --fields MOOD
 ```
 
 For ongoing selective edits, set `WRITE_MODE=missing` and `WRITE_FIELDS=MOOD` in `.env`. Add `INITIALKEY BPM` to the allowlist only if you want those fields and have selected their analyses, for example `MODELS=default key percival`. Leave genre out if Lidarr owns it. Use one writing service per library. Rescan a small album in Navidrome and inspect the genre and mood filters before expanding any trial.
@@ -203,7 +203,7 @@ Symbolic links are skipped during discovery. Hardlinked tracks can be analyzed. 
 ## Polling and local events
 
 ```bash
-python tag_music.py /music --auto --watch poll --poll-interval 300 --settle 20 --scan-jobs 4 --workers 1
+python src/tag_music.py /music --auto --watch poll --poll-interval 300 --settle 20 --scan-jobs 4 --workers 1
 ```
 
 - **NAS and CIFS** use polling. Every pass walks the selected trees, with directory listings distributed across `--scan-jobs` threads. Unchanged files with the same completed analysis and output settings skip hashing and inference. Mount only the desired root.
@@ -293,7 +293,8 @@ tail -f /var/lib/essentia-tagger/logs/tagger.log
 
 | Path | Purpose |
 | --- | --- |
-| `/opt/essentia-tagger` | Application files and virtual environment |
+| `/opt/essentia-tagger/src` | Application scripts, tagger package and manifest |
+| `/opt/essentia-tagger/.venv` | Service virtual environment |
 | `/etc/systemd/system/essentia-tagger.service` | Installed service definition |
 | `/etc/default/essentia-tagger` | Site-specific environment |
 | `/var/lib/essentia-tagger/models` | Model pairs and optional genre map |
@@ -321,6 +322,6 @@ For a manual directory scan, stop the watcher first. Adjust the music path and m
 ```bash
 systemctl stop essentia-tagger
 cd /opt/essentia-tagger
-runuser -u essentia -- .venv/bin/python tag_music.py /music --auto --model-dir /var/lib/essentia-tagger/models --data-dir /var/lib/essentia-tagger --write none
+runuser -u essentia -- .venv/bin/python src/tag_music.py /music --auto --model-dir /var/lib/essentia-tagger/models --data-dir /var/lib/essentia-tagger --write none
 systemctl start essentia-tagger
 ```
