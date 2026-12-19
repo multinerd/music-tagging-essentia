@@ -1,3 +1,6 @@
-essentia-tensorflow>=2.1b6
-mutagen>=1.47.0
-numpy>=1.20.0
+essentia-tensorflow==2.1b6.dev1389
+mutagen==1.48.1
+numpy==2.2.6; python_version < "3.11"
+numpy==2.3.5; python_version >= "3.11"
+PyYAML==6.0.3
+six==1.17.0

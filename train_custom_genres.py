@@ -1,372 +1,176 @@
 #!/usr/bin/env python3
-"""
-Train a custom genre model on YOUR OWN music for genres the built-in models
-don't know — Amapiano, Gqom, Afro House, Phonk, Jersey Club, or any personal
-Rekordbox crate vocabulary.
+"""Train a multi-label classifier on cached track-level EffNet features."""
 
-How it works
-------------
-No published Essentia/MTG model covers many newer scene genres, so this script
-lets you teach the tagger from your own labeled tracks. It reuses the same
-Discogs-EffNet embedding model the tagger already runs: each training track is
-converted into an embedding vector, then a small softmax classifier is trained
-on top (transfer learning — exactly how MTG builds its own classification
-heads). Training runs on CPU in seconds once embeddings are extracted.
-
-Training data layout — one folder per genre, 20+ tracks each (more is better):
-
-    training/
-    ├── Amapiano/         <- folder name = genre tag that will be written
-    │   ├── track1.mp3
-    │   └── ...
-    ├── Gqom/
-    ├── Afro House/
-    └── Other/            <- recommended: a mix of tracks from the REST of
-                             your library. "Other" is never written as a tag;
-                             it teaches the model when to stay quiet.
-
-Usage:
-    python train_custom_genres.py /path/to/training
-    python train_custom_genres.py /path/to/training --output ~/essentia_models/custom_genres
-
-Then tag with:
-    python tag_music.py /path/to/music --auto            # auto-detected
-    python tag_music.py /path/to/music --auto --custom-model ~/essentia_models/custom_genres
-"""
+import argparse
+import json
 import os
 import sys
-import json
-import argparse
-from datetime import datetime
+from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 
-from tag_music import (
-    AUDIO_EXTENSIONS,
-    CUSTOM_IGNORE_CLASSES,
-    CUSTOM_MODEL_DEFAULT_PREFIX,
-    EMBEDDING_MODEL_FILE,
-    MODEL_DIR,
-    model_path,
-)
-
-EMBEDDING_DIM_NOTE = "Discogs-EffNet embeddings (same model the tagger uses)"
+from tagger import audio, catalog, engine
+from tagger.classify import BACKGROUND
+from tagger.store import Store
 
 
-def find_training_classes(root):
-    """Map class name -> list of audio files, from one folder per genre"""
-    root = Path(root)
-    classes = {}
-    for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        if not entry.is_dir() or entry.name.startswith('.'):
+def fit(x, y, iterations, l2):
+    # One independent logistic classifier per label, with per-class balancing.
+    weights = np.zeros((x.shape[1], y.shape[1]), dtype=np.float32)
+    bias = np.zeros(y.shape[1], dtype=np.float32)
+    positives = y.mean(axis=0)
+    scale = np.where(y > 0, 0.5 / positives, 0.5 / (1 - positives))
+    rate = 1.0 / (0.25 * np.linalg.norm(x, ord="fro") ** 2 * scale.max() / len(y) + l2 + 1)
+    for _ in range(iterations):
+        prediction = 1 / (1 + np.exp(-np.clip(x @ weights + bias, -60, 60)))
+        delta = (prediction - y) * scale
+        weights -= rate * (x.T @ delta / len(x) + l2 * weights)
+        bias -= rate * delta.mean(axis=0)
+    return weights, bias
+
+
+def split(y, fraction, seed):
+    # No identical audio appears in both sets. Keep positives and negatives
+    # for every class on the training side, even for small overlapping sets.
+    train = np.ones(len(y), dtype=bool)
+    remaining = round(fraction * len(y))
+    counts = y.sum(axis=0)
+    n = len(y)
+    for i in np.random.default_rng(seed).permutation(n):
+        if remaining <= 0:
+            break
+        after = counts - y[i]
+        if (after > 0).all() and (after < n - 1).all():
+            counts = after
+            train[i] = False
+            remaining -= 1
+            n -= 1
+    return train
+
+
+def training_data(args, store):
+    records = {}
+    assigned = defaultdict(set)
+    revs = engine.revisions(["embedding"], args.max_duration, None)
+    store.record_models(revs, args.max_duration, None)
+    rng = np.random.default_rng(args.seed)
+    root = args.training_dir.expanduser().resolve()
+    for folder in sorted(root.iterdir()):
+        if not folder.is_dir() or folder.name.startswith("."):
             continue
-        files = sorted(
-            f for f in entry.rglob('*')
-            if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS
+        paths = sorted(
+            p
+            for p in folder.rglob("*")
+            if p.is_file() and p.suffix.lower() in catalog.AUDIO_EXTENSIONS
         )
-        if files:
-            classes[entry.name] = files
-    return classes
-
-
-def extract_track_features(embedding_model, filepath, max_duration, segments):
-    """Extract mean-pooled embedding vectors for one track.
-
-    The track is split into `segments` equal chunks of embedding frames and
-    each chunk is mean-pooled, giving several training samples per track —
-    a cheap augmentation that helps a lot with small crates.
-    """
-    from essentia.standard import MonoLoader
-
-    audio = MonoLoader(filename=str(filepath), sampleRate=16000, resampleQuality=1)()
-    max_samples = int(max_duration * 16000)
-    if max_samples and len(audio) > max_samples:
-        audio = audio[:max_samples]
-
-    emb = np.asarray(embedding_model(audio), dtype=np.float32)
-    emb = emb.reshape(-1, emb.shape[-1])
-    if emb.shape[0] == 0:
-        return []
-
-    if emb.shape[0] < segments * 2:
-        return [emb.mean(axis=0)]
-    chunks = np.array_split(emb, segments, axis=0)
-    return [c.mean(axis=0) for c in chunks]
-
-
-def stratified_split(y, val_fraction, seed):
-    """Return boolean mask: True = validation sample"""
-    rng = np.random.default_rng(seed)
-    val_mask = np.zeros(len(y), dtype=bool)
-    for cls in np.unique(y):
-        idx = np.where(y == cls)[0]
-        rng.shuffle(idx)
-        n_val = int(round(len(idx) * val_fraction))
-        if len(idx) >= 5:
-            n_val = max(1, n_val)
-        val_mask[idx[:n_val]] = True
-    return val_mask
-
-
-def train_softmax_regression(X, y, n_classes, l2=1e-3, lr=0.05, iters=500, seed=0):
-    """Multinomial logistic regression with Adam, plain numpy"""
-    rng = np.random.default_rng(seed)
-    n, d = X.shape
-    W = rng.normal(0, 0.01, size=(d, n_classes)).astype(np.float32)
-    b = np.zeros(n_classes, dtype=np.float32)
-    Y = np.eye(n_classes, dtype=np.float32)[y]
-
-    mW = np.zeros_like(W); vW = np.zeros_like(W)
-    mb = np.zeros_like(b); vb = np.zeros_like(b)
-    beta1, beta2, eps = 0.9, 0.999, 1e-8
-
-    for t in range(1, iters + 1):
-        z = X @ W + b
-        z -= z.max(axis=1, keepdims=True)
-        p = np.exp(z)
-        p /= p.sum(axis=1, keepdims=True)
-
-        gz = (p - Y) / n
-        gW = X.T @ gz + l2 * W
-        gb = gz.sum(axis=0)
-
-        mW = beta1 * mW + (1 - beta1) * gW
-        vW = beta2 * vW + (1 - beta2) * gW * gW
-        mb = beta1 * mb + (1 - beta1) * gb
-        vb = beta2 * vb + (1 - beta2) * gb * gb
-        c1 = 1 - beta1 ** t
-        c2 = 1 - beta2 ** t
-        W -= lr * (mW / c1) / (np.sqrt(vW / c2) + eps)
-        b -= lr * (mb / c1) / (np.sqrt(vb / c2) + eps)
-
-    return W, b
-
-
-def predict(X, W, b):
-    z = X @ W + b
-    z -= z.max(axis=1, keepdims=True)
-    p = np.exp(z)
-    p /= p.sum(axis=1, keepdims=True)
-    return p
+        rng.shuffle(paths)
+        for path in paths[: args.max_per_genre]:
+            sig = audio.signature(path)
+            aid = audio.audio_id(path)
+            if aid not in records:
+                _, vector = store.lookup(aid, revs)
+                if vector is None:
+                    fresh, vector, errors = engine.analyze(
+                        path, ["embedding"], args.model_dir, args.max_duration, None
+                    )
+                    if errors or vector is None:
+                        raise ValueError(f"{path}: {errors}")
+                    if sig != audio.signature(path):
+                        raise ValueError(f"{path} changed during training")
+                    # Keep training paths out of the similarity search view.
+                    store.cache_only(aid, revs, fresh, vector)
+                records[aid] = np.frombuffer(vector, dtype="<f4")
+            if folder.name.casefold() not in BACKGROUND:
+                assigned[aid].add(folder.name)
+        print(f"{folder.name}: {min(len(paths), args.max_per_genre)} inputs", flush=True)
+    classes = sorted(set().union(*assigned.values()))
+    if not records or not classes:
+        raise ValueError("Expected a folder per genre and optional Other/ negatives")
+    x = np.stack(list(records.values()))
+    y = np.array([[c in assigned[key] for c in classes] for key in records], dtype=np.float32)
+    if (y.sum(axis=0) == len(y)).any():
+        raise ValueError("Every genre needs negative examples. Add unrelated tracks under Other/.")
+    return x, y, classes
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description='Train a custom genre model from folders of your own tracks',
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Example:
-  python train_custom_genres.py ~/training \\
-      --output ~/essentia_models/custom_genres
-
-Training folder layout (folder name = genre tag; 'Other' = background class):
-  ~/training/Amapiano/*.mp3
-  ~/training/Gqom/*.flac
-  ~/training/Afro House/*.mp3
-  ~/training/Other/*.mp3
-"""
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("training_dir", type=Path)
+    p.add_argument("--output", "-o", type=Path)
+    p.add_argument("--model-dir", type=Path, default=catalog.MODEL_DIR)
+    p.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path(os.getenv("DATA_DIR", "~/.local/share/essentia-tagger")),
     )
-    parser.add_argument('training_dir', help='Directory with one sub-folder per genre')
-    parser.add_argument('--output', '-o', default=None, metavar='PREFIX',
-                        help=f'Output path prefix for <prefix>.json/<prefix>.npz '
-                             f'(default: <model-dir>/{CUSTOM_MODEL_DEFAULT_PREFIX})')
-    parser.add_argument('--model-dir', default=None, metavar='DIR',
-                        help='Directory containing the Essentia models (default: ~/essentia_models)')
-    parser.add_argument('--max-per-genre', type=int, default=200, metavar='N',
-                        help='Max tracks per genre to use (default: 200)')
-    parser.add_argument('--max-duration', type=int, default=240, metavar='SECS',
-                        help='Seconds of audio analyzed per track (default: 240)')
-    parser.add_argument('--segments', type=int, default=3, metavar='N',
-                        help='Training samples extracted per track (default: 3)')
-    parser.add_argument('--val-fraction', type=float, default=0.2, metavar='F',
-                        help='Fraction of tracks held out for validation (default: 0.2)')
-    parser.add_argument('--iters', type=int, default=500, help='Training iterations (default: 500)')
-    parser.add_argument('--l2', type=float, default=1e-3, help='L2 regularization (default: 1e-3)')
-    parser.add_argument('--seed', type=int, default=42, help='Random seed (default: 42)')
-    args = parser.parse_args()
-
-    model_dir = os.path.expanduser(args.model_dir) if args.model_dir else MODEL_DIR
-    output_prefix = os.path.expanduser(args.output) if args.output else os.path.join(
-        model_dir, CUSTOM_MODEL_DEFAULT_PREFIX)
-
-    print("=" * 70)
-    print("🎓 CUSTOM GENRE MODEL TRAINER")
-    print("=" * 70)
-
-    training_dir = Path(os.path.expanduser(args.training_dir))
-    if not training_dir.is_dir():
-        print(f"❌ Not a directory: {training_dir}")
-        sys.exit(1)
-
-    classes = find_training_classes(training_dir)
-    if len(classes) < 2:
-        print("❌ Need at least 2 genre folders with audio files inside.")
-        print(f"   Found: {list(classes) or 'none'}")
-        print("   Layout: training/<Genre Name>/*.mp3 — one folder per genre")
-        sys.exit(1)
-
-    class_names = list(classes.keys())
-    print(f"\n📚 Found {len(class_names)} genres:")
-    warned = False
-    for name in class_names:
-        note = " (background class — never written as a tag)" \
-            if name.lower() in CUSTOM_IGNORE_CLASSES else ""
-        print(f"   • {name}: {len(classes[name])} tracks{note}")
-        if len(classes[name]) < 10:
-            warned = True
-    if warned:
-        print("\n   ⚠️  Genres with fewer than 10 tracks will train poorly — add more if you can.")
-    if not any(n.lower() in CUSTOM_IGNORE_CLASSES for n in class_names):
-        print("\n   💡 TIP: add an 'Other' folder with a random mix of tracks from the")
-        print("      rest of your library. It teaches the model when NOT to fire,")
-        print("      which greatly reduces false positives.")
-
-    emb_path = model_path(EMBEDDING_MODEL_FILE, model_dir)
-    if not os.path.isfile(emb_path):
-        print(f"\n❌ Embedding model missing: {emb_path}")
-        print("   Run: bash download_models.sh")
-        sys.exit(1)
-
-    print(f"\n🔄 Loading embedding model ({EMBEDDING_DIM_NOTE})...")
-    os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '3')
-    import essentia
-    essentia.log.warningActive = False
-    essentia.log.infoActive = False
-    from essentia.standard import TensorflowPredictEffnetDiscogs
-
-    embedding_model = TensorflowPredictEffnetDiscogs(
-        graphFilename=emb_path, output="PartitionedCall:1")
-
-    # ------------------------------------------------------------------
-    # Extract features
-    # ------------------------------------------------------------------
-    X_list, y_list, track_ids = [], [], []
-    rng = np.random.default_rng(args.seed)
-    total_tracks = sum(min(len(f), args.max_per_genre) for f in classes.values())
-    done = 0
-    failed = 0
-    print(f"\n🎵 Extracting embeddings from {total_tracks} tracks "
-          f"(~1-3s per track on CPU)...\n")
-
-    for cls_idx, name in enumerate(class_names):
-        files = list(classes[name])
-        if len(files) > args.max_per_genre:
-            files = [files[i] for i in rng.choice(len(files), args.max_per_genre, replace=False)]
-        for f in files:
-            done += 1
-            try:
-                feats = extract_track_features(
-                    embedding_model, f, args.max_duration, args.segments)
-            except Exception as e:
-                failed += 1
-                print(f"   [{done}/{total_tracks}] ⚠️  {f.name}: {e}")
-                continue
-            for vec in feats:
-                X_list.append(vec)
-                y_list.append(cls_idx)
-                track_ids.append(done)
-            if done % 10 == 0 or done == total_tracks:
-                print(f"   [{done}/{total_tracks}] {name}: {f.name}")
-
-    if failed:
-        print(f"\n   ⚠️  {failed} tracks failed to analyze and were skipped")
-
-    X = np.stack(X_list).astype(np.float32)
-    y = np.array(y_list)
-    track_ids = np.array(track_ids)
-    print(f"\n📊 {X.shape[0]} training samples × {X.shape[1]} dims "
-          f"from {len(np.unique(track_ids))} tracks")
-
-    present = np.unique(y)
-    if len(present) < 2:
-        print("❌ After extraction, fewer than 2 genres have usable tracks. Cannot train.")
-        sys.exit(1)
-
-    # ------------------------------------------------------------------
-    # Split by track (all segments of a track stay on the same side)
-    # ------------------------------------------------------------------
-    unique_tracks = np.unique(track_ids)
-    track_labels = np.array([y[track_ids == t][0] for t in unique_tracks])
-    track_val_mask = stratified_split(track_labels, args.val_fraction, args.seed)
-    val_tracks = set(unique_tracks[track_val_mask].tolist())
-    val_mask = np.isin(track_ids, list(val_tracks))
-
-    feat_mean = X.mean(axis=0)
-    feat_std = X.std(axis=0)
-    feat_std[feat_std < 1e-6] = 1.0
-    Xn = (X - feat_mean) / feat_std
-
-    # ------------------------------------------------------------------
-    # Train
-    # ------------------------------------------------------------------
-    print(f"\n🏋️  Training softmax classifier ({args.iters} iterations)...")
-    W, b = train_softmax_regression(
-        Xn[~val_mask], y[~val_mask], len(class_names),
-        l2=args.l2, iters=args.iters, seed=args.seed)
-
-    train_acc = float(np.mean(predict(Xn[~val_mask], W, b).argmax(axis=1) == y[~val_mask]))
-    print(f"   Train accuracy: {train_acc:.1%}")
-
-    val_accuracy = None
-    if val_mask.any():
-        # Per-track validation: average segment probabilities per track
-        correct = 0
-        per_class = {i: [0, 0] for i in range(len(class_names))}
-        confusions = {}
-        for t in sorted(val_tracks):
-            m = track_ids == t
-            p = predict(Xn[m], W, b).mean(axis=0)
-            true = int(y[m][0])
-            pred = int(p.argmax())
-            per_class[true][1] += 1
-            if pred == true:
-                correct += 1
-                per_class[true][0] += 1
-            else:
-                key = (class_names[true], class_names[pred])
-                confusions[key] = confusions.get(key, 0) + 1
-        val_accuracy = correct / len(val_tracks)
-        print(f"\n✅ Validation accuracy: {val_accuracy:.1%} "
-              f"({correct}/{len(val_tracks)} held-out tracks)")
-        print("   Per genre:")
-        for i, name in enumerate(class_names):
-            ok, tot = per_class[i]
-            if tot:
-                print(f"   • {name}: {ok}/{tot}")
-        if confusions:
-            print("   Most confused (true → predicted):")
-            for (a, bname), c in sorted(confusions.items(), key=lambda kv: -kv[1])[:5]:
-                print(f"   • {a} → {bname}: {c}×")
-        if val_accuracy < 0.7:
-            print("\n   ⚠️  Below ~70% the model will mislabel a lot. Add more tracks per")
-            print("      genre, or merge genres that are hard to tell apart.")
-
-    # ------------------------------------------------------------------
-    # Save
-    # ------------------------------------------------------------------
-    os.makedirs(os.path.dirname(output_prefix) or '.', exist_ok=True)
-    np.savez(output_prefix + '.npz',
-             W=W.astype(np.float32), b=b.astype(np.float32),
-             feat_mean=feat_mean.astype(np.float32), feat_std=feat_std.astype(np.float32))
+    p.add_argument("--max-duration", type=int, default=300)
+    p.add_argument("--max-per-genre", type=int, default=200)
+    p.add_argument("--val-fraction", type=float, default=0.2)
+    p.add_argument("--iters", type=int, default=500)
+    p.add_argument("--l2", type=float, default=0.001)
+    p.add_argument("--seed", type=int, default=42)
+    args = p.parse_args()
+    if (
+        args.max_duration < 0
+        or min(args.max_per_genre, args.iters) < 1
+        or not 0 <= args.val_fraction < 1
+        or args.l2 < 0
+    ):
+        p.error("Invalid training limits")
+    args.model_dir = args.model_dir.expanduser().resolve()
+    output = (args.output or args.model_dir / "custom_genres").expanduser().resolve()
+    root = args.training_dir.expanduser().resolve()
+    if output.is_relative_to(root) or args.data_dir.expanduser().resolve().is_relative_to(root):
+        p.error("Keep the training outputs and database outside the training directory")
+    catalog.ensure(args.model_dir, ["embedding"])
+    store = Store(args.data_dir.expanduser() / "analysis.sqlite3")
+    try:
+        x, y, classes = training_data(args, store)
+    finally:
+        store.close()
+    train = split(y, args.val_fraction, args.seed)
+    mean = x[train].mean(axis=0)
+    std = x[train].std(axis=0)
+    std[std < 1e-6] = 1
+    z = (x - mean) / std
+    weights, bias = fit(z[train], y[train], args.iters, args.l2)
+    metrics = {}
+    if (~train).any():
+        preds = z[~train] @ weights + bias >= 0
+        actual = y[~train] > 0
+        for i, label in enumerate(classes):
+            tp = int(np.sum(preds[:, i] & actual[:, i]))
+            metrics[label] = {
+                "true_positive": tp,
+                "predicted": int(preds[:, i].sum()),
+                "actual": int(actual[:, i].sum()),
+            }
+            print(label, metrics[label])
+    else:
+        print("No separate validation tracks available")
     meta = {
-        'name': os.path.basename(output_prefix),
-        'classes': class_names,
-        'embedding_model': EMBEDDING_MODEL_FILE,
-        'trained': datetime.now().isoformat(timespec='seconds'),
-        'tracks_per_class': {n: len(classes[n]) for n in class_names},
-        'segments_per_track': args.segments,
-        'validation_accuracy': val_accuracy,
+        "name": output.name,
+        "classes": classes,
+        "activation": "sigmoid",
+        "embedding_sha256": catalog.REGISTRY["embedding"]["pb"],
+        "max_duration": args.max_duration,
+        "trained": datetime.now(timezone.utc).isoformat(),
+        "train_tracks": int(train.sum()),
+        "validation_tracks": int((~train).sum()),
+        "validation": metrics,
     }
-    with open(output_prefix + '.json', 'w', encoding='utf-8') as f:
-        json.dump(meta, f, indent=2, ensure_ascii=False)
-
-    print(f"\n💾 Saved model: {output_prefix}.npz + .json")
-    print("\n🎸 Use it when tagging:")
-    print(f"   python tag_music.py /path/to/music --auto --custom-model {output_prefix}")
-    if output_prefix == os.path.join(model_dir, CUSTOM_MODEL_DEFAULT_PREFIX):
-        print("   (or just run tag_music.py — this location is auto-detected)")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(str(output) + ".npz", W=weights, b=bias, feat_mean=mean, feat_std=std)
+    Path(str(output) + ".json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"Saved model pair at {output}")
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:  # noqa: BLE001 - surface CLI errors with nonzero status
+        sys.exit(str(exc))

@@ -1,2436 +1,359 @@
 #!/usr/bin/env python3
-"""
-Analyze music library with Essentia and write genre/mood to tags
-Supports both interactive mode and CLI arguments for automation
-"""
+"""Analyze local media, cache the results, and optionally write selected metadata."""
+
 import os
-import json
-import sys
+
+for key, value in (
+    ("TF_CPP_MIN_LOG_LEVEL", "2"),
+    ("TF_NUM_INTEROP_THREADS", "1"),
+    ("TF_NUM_INTRAOP_THREADS", "2"),
+    ("OMP_NUM_THREADS", "1"),
+    ("OPENBLAS_NUM_THREADS", "1"),
+):
+    os.environ.setdefault(key, value)
+
 import argparse
-import multiprocessing
+import logging
+import sys
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from datetime import datetime
-import platform
-import numpy as np
 
-# Essentia/TF imports are deferred to EssentiaAnalyzer.__init__ and worker
-# processes so that TF thread settings can be configured before initialization.
-import mutagen
-from mutagen.flac import FLAC
-from mutagen.id3 import ID3, TCON, COMM
-from mutagen.oggvorbis import OggVorbis
-from mutagen.oggopus import OggOpus
-from mutagen.mp4 import MP4
-from mutagen.aiff import AIFF
-from mutagen.wavpack import WavPack
-from mutagen.musepack import Musepack
-from mutagen.apev2 import APEv2
-from mutagen.asf import ASF
+from tagger import catalog, engine, scan
+from tagger.classify import genre_map
+from tagger.store import Store
 
-# Supported audio file extensions
-# Analysis: all formats Essentia MonoLoader can decode (via FFmpeg)
-# Tag writing: each format uses an appropriate tag writer
-AUDIO_EXTENSIONS = {
-    '.flac',                    # FLAC - Vorbis comments
-    '.mp3',                     # MP3 - ID3v2
-    '.ogg', '.oga',             # Ogg Vorbis - Vorbis comments
-    '.opus',                    # Opus - Vorbis comments
-    '.m4a', '.m4b', '.mp4', '.aac',  # AAC/ALAC - MP4 atoms
-    '.wma',                     # WMA - ASF attributes
-    '.aiff', '.aif',            # AIFF - ID3v2
-    '.wav',                     # WAV - ID3v2 (via mutagen)
-    '.wv',                      # WavPack - APEv2
-    '.ape',                     # Monkey's Audio - APEv2
-    '.mpc', '.mp+',             # Musepack - APEv2
-    '.dsf',                     # DSD Stream File - ID3v2
-}
-
-# Model directory (overridable with --model-dir)
-MODEL_DIR = os.path.expanduser('~/essentia_models')
-
-# Model files (all resolved relative to MODEL_DIR at load time)
-EMBEDDING_MODEL_FILE = 'discogs-effnet-bs64-1.pb'
-MOOD_MODEL_FILE = 'mtg_jamendo_moodtheme-discogs-effnet-1.pb'
-MOOD_METADATA_FILE = 'mtg_jamendo_moodtheme-discogs-effnet-1.json'
-
-# Selectable genre model backends.
-# - effnet: Discogs-EffNet embeddings + Discogs-400 classification head.
-#   Small and fast; the original backend of this tool.
-# - maest:  MAEST-30s transformer (2024) trained on the Discogs23 dataset
-#   (4M tracks, 519 styles). More accurate and covers 119 additional styles
-#   (Footwork, UK Funky, Ghettotech, Glitch Hop, Kwaito, Trap, Favela Funk,
-#   Baltimore Club, Witch House, ...) at the cost of a ~332MB model and
-#   roughly 10x slower CPU inference.
-GENRE_BACKENDS = {
-    'effnet': {
-        'label': 'Discogs-EffNet (fast, 400 genres)',
-        'genre_model': 'genre_discogs400-discogs-effnet-1.pb',
-        'genre_metadata': 'genre_discogs400-discogs-effnet-1.json',
-    },
-    'maest': {
-        'label': 'MAEST-30s (519 genres, higher accuracy, slower)',
-        'genre_model': 'discogs-maest-30s-pw-519l-2.pb',
-        'genre_metadata': 'discogs-maest-30s-pw-519l-2.json',
-        # Sigmoid predictions output node of the frozen MAEST graph
-        'output_node': 'PartitionedCall/Identity_13',
-    },
-}
-DEFAULT_BACKEND = 'effnet'
-
-# Default location of a user-trained custom genre model (see
-# train_custom_genres.py). If <prefix>.json + <prefix>.npz exist they can be
-# used to tag genres missing from the built-in models (Amapiano, Gqom, ...).
-CUSTOM_MODEL_DEFAULT_PREFIX = 'custom_genres'
-
-# Custom-model classes with these names are treated as a negative/background
-# class and never written as tags.
-CUSTOM_IGNORE_CLASSES = {'other', '_other', 'none', 'background'}
-
-# Default genre alias/hide map file (auto-used when present in MODEL_DIR)
-GENRE_MAP_DEFAULT_FILE = 'genre_map.json'
+logger = logging.getLogger(__name__)
 
 
-def model_path(filename, model_dir=None):
-    """Resolve a model file name against the (possibly overridden) model dir"""
-    return os.path.join(model_dir or MODEL_DIR, filename)
-
-
-def format_genre_tag(raw_genre, style='parent_child'):
-    """
-    Format genre tags for better readability
-    
-    Args:
-        raw_genre: Raw genre string like "Rock---Alternative Rock"
-        style: Formatting style
-            - 'parent_child': "Rock - Alternative Rock" (default)
-            - 'child_parent': "Alternative Rock - Rock"
-            - 'child_only': "Alternative Rock"
-            - 'raw': "Rock---Alternative Rock" (no formatting)
-    
-    Returns:
-        Formatted genre string
-    """
-    if style == 'raw':
-        return raw_genre
-    
-    # Split on triple dash
-    if '---' in raw_genre:
-        parts = raw_genre.split('---')
-        parent = parts[0].strip()
-        child = parts[1].strip() if len(parts) > 1 else ''
-        
-        if style == 'parent_child':
-            # "Rock - Alternative Rock"
-            if child:
-                return f"{parent} - {child}"
-            else:
-                return parent
-        
-        elif style == 'child_parent':
-            # "Alternative Rock - Rock"
-            if child:
-                return f"{child} - {parent}"
-            else:
-                return parent
-        
-        elif style == 'child_only':
-            # "Alternative Rock" (just the specific genre)
-            return child if child else parent
-    
-    # No triple dash, return as-is
-    return raw_genre
-
-
-def format_mood_tag(raw_mood):
-    """
-    Format mood tags for better readability
-
-    Args:
-        raw_mood: Raw mood string
-
-    Returns:
-        Formatted mood string (capitalized, etc.)
-    """
-    # Capitalize first letter of each word
-    return raw_mood.title()
-
-
-def resolve_custom_model_path(path_or_prefix):
-    """Resolve a custom genre model argument to a (json_path, npz_path) pair.
-
-    Accepts the path with or without the .json/.npz extension.
-    Returns None if the pair cannot be found.
-    """
-    if not path_or_prefix:
-        return None
-    p = os.path.expanduser(str(path_or_prefix))
-    if p.endswith('.json') or p.endswith('.npz'):
-        p = p.rsplit('.', 1)[0]
-    json_path, npz_path = p + '.json', p + '.npz'
-    if os.path.isfile(json_path) and os.path.isfile(npz_path):
-        return json_path, npz_path
-    return None
-
-
-def load_custom_model(path_or_prefix):
-    """Load a user-trained custom genre model (see train_custom_genres.py).
-
-    Returns a dict with weights and class names, or raises ValueError with an
-    actionable message.
-    """
-    resolved = resolve_custom_model_path(path_or_prefix)
-    if not resolved:
-        raise ValueError(
-            f"Custom genre model not found: {path_or_prefix} "
-            f"(expected <prefix>.json and <prefix>.npz — train one with train_custom_genres.py)"
-        )
-    json_path, npz_path = resolved
-    with open(json_path, 'r', encoding='utf-8') as f:
-        meta = json.load(f)
-    data = np.load(npz_path)
-    model = {
-        'classes': meta['classes'],
-        'W': data['W'].astype(np.float32),
-        'b': data['b'].astype(np.float32),
-        'feat_mean': data['feat_mean'].astype(np.float32),
-        'feat_std': data['feat_std'].astype(np.float32),
-        'name': meta.get('name', os.path.basename(json_path).rsplit('.', 1)[0]),
-    }
-    if model['W'].shape[1] != len(model['classes']):
-        raise ValueError("Custom genre model is corrupt: weight/class count mismatch")
-    return model
-
-
-def predict_custom_genres(custom_model, embeddings):
-    """Predict custom genre probabilities from EffNet embeddings.
-
-    Embeddings are mean-pooled over time to a single track vector, matching
-    how train_custom_genres.py builds its training features.
-    Returns a list of (class_name, probability) sorted by probability.
-    """
-    emb = np.asarray(embeddings, dtype=np.float32)
-    x = emb.reshape(-1, emb.shape[-1]).mean(axis=0)
-    x = (x - custom_model['feat_mean']) / custom_model['feat_std']
-    z = x @ custom_model['W'] + custom_model['b']
-    z -= z.max()
-    p = np.exp(z)
-    p /= p.sum()
-    ranked = sorted(zip(custom_model['classes'], p.tolist()), key=lambda t: t[1], reverse=True)
-    return ranked
-
-
-def load_genre_map(path):
-    """Load a genre alias/hide map from a JSON file.
-
-    Format:
-        {
-          "aliases": {"Electronic---Drum n Bass": "Drum & Bass", ...},
-          "hide":    ["Non-Music---Dialogue", ...]
-        }
-    Keys/entries match either the raw model label ("Parent---Child") or the
-    formatted tag; matching is case-insensitive.
-    """
-    with open(os.path.expanduser(path), 'r', encoding='utf-8') as f:
-        raw = json.load(f)
-    aliases = {str(k).lower(): str(v) for k, v in (raw.get('aliases') or {}).items()}
-    hide = {str(h).lower() for h in (raw.get('hide') or [])}
-    return {'aliases': aliases, 'hide': hide}
-
-
-def apply_genre_map(genres, genre_format, genre_map):
-    """Format genre entries and apply the alias/hide map with deduplication.
-
-    Args:
-        genres: list of {'label': raw_label, 'confidence': float}
-        genre_format: formatting style for format_genre_tag
-        genre_map: dict from load_genre_map, or None
-
-    Returns:
-        (kept_genres, formatted_tags) — parallel lists after hiding/aliasing
-    """
-    aliases = (genre_map or {}).get('aliases', {})
-    hide = (genre_map or {}).get('hide', set())
-    kept, formatted, seen = [], [], set()
-    for g in genres:
-        raw = g['label']
-        tag = format_genre_tag(raw, style=genre_format)
-        if raw.lower() in hide or tag.lower() in hide:
-            continue
-        tag = aliases.get(raw.lower(), aliases.get(tag.lower(), tag))
-        key = tag.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        kept.append(g)
-        formatted.append(tag)
-    return kept, formatted
-
-
-class Logger:
-    """Dual output to console and log file"""
-    def __init__(self, log_file):
-        self.log_file = log_file
-        self.file_handle = open(log_file, 'w', encoding='utf-8')
-        self.write_header()
-    
-    def write_header(self):
-        """Write log file header"""
-        header = f"""
-{'=' * 80}
-ESSENTIA MUSIC TAGGER - LOG FILE
-Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-{'=' * 80}
-
-"""
-        self.file_handle.write(header)
-        self.file_handle.flush()
-    
-    def log(self, message, console=True, file=True):
-        """Write to console and/or file"""
-        if console:
-            print(message)
-        if file:
-            self.file_handle.write(message + '\n')
-            self.file_handle.flush()
-    
-    def log_config(self, config, music_path):
-        """Log configuration"""
-        if config.enable_genres and config.enable_moods:
-            mode_label = "Genres & Moods"
-        elif config.enable_genres:
-            mode_label = "Genres only"
-        else:
-            mode_label = "Moods only"
-
-        if isinstance(music_path, list):
-            path_str = '\n                 '.join(music_path)
-        else:
-            path_str = music_path
-
-        config_text = f"""
-CONFIGURATION:
-{'-' * 80}
-Target Directory: {path_str}
-Model Directory: {MODEL_DIR}
-Analysis Mode: {mode_label}
-"""
-        if config.enable_genres:
-            backend_label = GENRE_BACKENDS[config.genre_backend]['label']
-            config_text += f"""Genre Settings:
-  - Genre model: {config.genre_backend} ({backend_label})
-  - Number of genres: {config.top_n_genres}
-  - Confidence threshold: {config.genre_threshold:.1%}
-  - Genre format: {config.genre_format}
-"""
-            if config.custom_model_path:
-                config_text += f"""  - Custom genre model: {config.custom_model_path} (threshold: {config.custom_threshold:.0%})
-  - Custom genres only: {config.custom_only}
-"""
-            if config.genre_map:
-                config_text += f"  - Genre map: {len(config.genre_map['aliases'])} aliases, {len(config.genre_map['hide'])} hidden\n"
-        if config.enable_moods:
-            config_text += f"""Mood Settings:
-  - Confidence threshold: {config.mood_threshold:.1%}
-"""
-        config_text += f"""Other Settings:
-  - Dry run mode: {config.dry_run}
-  - Write confidence tags: {config.write_confidence_tags}
-  - Overwrite existing: {config.overwrite_existing}
-  - Verbose output: {config.verbose}
-  - Parallel workers: {config.workers}
-  - Max audio duration: {int(config.max_audio_duration) if config.max_audio_duration < float('inf') else 'unlimited'}s
-{'=' * 80}
-
-"""
-        self.file_handle.write(config_text)
-        self.file_handle.flush()
-    
-    def log_analysis(self, filepath, results, relative_path):
-        """Log detailed analysis results"""
-        log_entry = f"""
-FILE: {relative_path}
-{'-' * 80}
-"""
-        
-        # Genre results (raw)
-        if results.get('genres'):
-            log_entry += "GENRES (raw predictions):\n"
-            for g in results['genres']:
-                log_entry += f"  • {g['label']}: {g['confidence']:.2%}\n"
-        elif 'genres' not in results:
-            log_entry += "GENRES: Disabled\n"
-        else:
-            log_entry += "GENRES: None passed threshold\n"
-
-        # Custom genre model predictions
-        if results.get('all_custom_debug'):
-            log_entry += "\nCUSTOM GENRE MODEL (all probabilities):\n"
-            for label, conf in results['all_custom_debug']:
-                log_entry += f"  • {label}: {conf:.2%}\n"
-        
-        # Formatted genres
-        if results.get('formatted_genres'):
-            log_entry += "\nGENRES (formatted for tags):\n"
-            for fg in results['formatted_genres']:
-                log_entry += f"  • {fg}\n"
-        
-        # All genre predictions (top 10)
-        if results.get('all_genres_debug'):
-            log_entry += "\nALL GENRE PREDICTIONS (top 10):\n"
-            for label, conf in results['all_genres_debug']:
-                log_entry += f"  • {label}: {conf:.2%}\n"
-        
-        # Mood results (raw)
-        if results.get('moods'):
-            log_entry += f"\nMOODS (raw predictions - {len(results['moods'])} total):\n"
-            for m in results['moods']:
-                log_entry += f"  • {m['label']}: {m['confidence']:.2%}\n"
-        elif 'moods' not in results:
-            log_entry += "\nMOODS: Disabled\n"
-        else:
-            log_entry += "\nMOODS: None passed threshold\n"
-        
-        # Formatted moods
-        if results.get('formatted_moods'):
-            log_entry += "\nMOODS (formatted for tags):\n"
-            for fm in results['formatted_moods']:
-                log_entry += f"  • {fm}\n"
-        
-        # All mood predictions (top 10)
-        if results.get('all_moods_debug'):
-            log_entry += "\nALL MOOD PREDICTIONS (top 10):\n"
-            for label, conf in results['all_moods_debug'][:10]:
-                log_entry += f"  • {label}: {conf:.2%}\n"
-        
-        log_entry += f"\n{'=' * 80}\n"
-        
-        self.file_handle.write(log_entry)
-        self.file_handle.flush()
-    
-    def log_summary(self, processed, errors, skipped):
-        """Log final summary"""
-        summary = f"""
-{'=' * 80}
-PROCESSING SUMMARY
-{'=' * 80}
-Total Processed: {processed}
-Errors: {errors}
-Skipped: {skipped}
-Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-{'=' * 80}
-"""
-        self.file_handle.write(summary)
-        self.file_handle.flush()
-    
-    def close(self):
-        """Close log file"""
-        self.file_handle.close()
-
-
-# Persistent settings file for storing default library path
-SETTINGS_FILE = os.path.expanduser('~/.essentia_tagger.json')
-
-
-def load_settings():
-    """Load persistent settings (default library path, etc.)"""
-    if os.path.exists(SETTINGS_FILE):
-        try:
-            with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError):
-            pass
-    return {}
-
-
-def save_settings(settings):
-    """Save persistent settings to disk"""
-    try:
-        with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(settings, f, indent=2)
-    except IOError as e:
-        print(f"   \u26a0\ufe0f  Could not save settings: {e}")
-
-
-class Config:
-    """Runtime configuration from user prompts"""
-    def __init__(self):
-        self.dry_run = True
-        self.enable_genres = True
-        self.enable_moods = True
-        self.top_n_genres = 3
-        self.genre_threshold = 0.15
-        self.mood_threshold = 0.005
-        self.write_confidence_tags = True
-        self.overwrite_existing = False
-        self.verbose = True
-        self.log_file = None
-        self.genre_format = 'parent_child'
-        self.default_library_path = None
-        self.workers = max(1, (os.cpu_count() or 2) // 2)
-        self.max_audio_duration = 300  # seconds — cap audio sent to TF models
-        self.genre_backend = DEFAULT_BACKEND   # 'effnet' or 'maest'
-        self.custom_model_path = None          # prefix of <p>.json/<p>.npz, or None
-        self.custom_threshold = 0.5            # min softmax prob to tag a custom genre
-        self.custom_only = False               # tag only custom genres (skip built-in genre model)
-        self.genre_map = None                  # loaded alias/hide map dict, or None
-
-    def to_analysis_dict(self):
-        """Plain-dict snapshot of the fields the analysis code needs.
-
-        Used both by the in-process analyzer and as the picklable payload
-        sent to multiprocessing workers.
-        """
-        return {
-            'enable_genres': self.enable_genres,
-            'enable_moods': self.enable_moods,
-            'top_n_genres': self.top_n_genres,
-            'genre_threshold': self.genre_threshold,
-            'mood_threshold': self.mood_threshold,
-            'genre_format': self.genre_format,
-            'overwrite_existing': self.overwrite_existing,
-            'dry_run': self.dry_run,
-            'write_confidence_tags': self.write_confidence_tags,
-            'verbose': self.verbose,
-            'max_audio_duration': self.max_audio_duration,
-            'genre_backend': self.genre_backend,
-            'custom_model_path': self.custom_model_path,
-            'custom_threshold': self.custom_threshold,
-            'custom_only': self.custom_only,
-            'genre_map': self.genre_map,
-        }
-
-
-def load_analysis_models(model_dir, cfg, log=None):
-    """Load every TF model required by the given analysis configuration.
-
-    Shared by the sequential analyzer and each multiprocessing worker.
-
-    Args:
-        model_dir: directory containing the downloaded models
-        cfg: dict from Config.to_analysis_dict()
-        log: optional callable for status messages
-
-    Returns:
-        dict with any of the keys:
-            embedding    - EffNet embedding model (for moods / effnet genres / custom)
-            genre_head   - Discogs-400 head (effnet backend)
-            genre_labels - class list of the active built-in genre model
-            maest        - MAEST model predicting 519 styles directly
-            mood / mood_labels
-            custom       - user-trained custom genre model
-    """
-    def _log(msg):
-        if log:
-            log(msg)
-
-    import essentia
-    essentia.log.warningActive = False
-    from essentia import standard as es_standard
-    from essentia.standard import TensorflowPredictEffnetDiscogs, TensorflowPredict2D
-
-    backend = cfg.get('genre_backend', DEFAULT_BACKEND)
-    if backend not in GENRE_BACKENDS:
-        raise ValueError(f"Unknown genre model backend: {backend}")
-
-    models = {}
-    genres_on = cfg['enable_genres']
-    use_builtin_genres = genres_on and not cfg.get('custom_only')
-    use_custom = genres_on and cfg.get('custom_model_path')
-
-    # EffNet embeddings feed moods, the effnet genre head and custom models
-    need_embedding = (
-        cfg['enable_moods']
-        or (use_builtin_genres and backend == 'effnet')
-        or bool(use_custom)
+def parser():
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
-    if need_embedding:
-        emb_path = model_path(EMBEDDING_MODEL_FILE, model_dir)
-        if not os.path.isfile(emb_path):
-            raise FileNotFoundError(
-                f"Embedding model missing: {emb_path}\n"
-                f"      Run: bash download_models.sh"
-            )
-        models['embedding'] = TensorflowPredictEffnetDiscogs(
-            graphFilename=emb_path,
-            output="PartitionedCall:1"
-        )
-
-    if use_builtin_genres:
-        spec = GENRE_BACKENDS[backend]
-        genre_path = model_path(spec['genre_model'], model_dir)
-        meta_path = model_path(spec['genre_metadata'], model_dir)
-        if not os.path.isfile(genre_path) or not os.path.isfile(meta_path):
-            hint = "bash download_models.sh --maest" if backend == 'maest' else "bash download_models.sh"
-            raise FileNotFoundError(
-                f"Genre model for backend '{backend}' missing: {genre_path}\n"
-                f"      Run: {hint}"
-            )
-        if backend == 'maest':
-            predict_maest = getattr(es_standard, 'TensorflowPredictMAEST', None)
-            if predict_maest is None:
-                raise RuntimeError(
-                    "This essentia-tensorflow build has no TensorflowPredictMAEST support.\n"
-                    "      Upgrade with: pip install -U essentia-tensorflow"
-                )
-            # lastPatchMode='repeat' keeps tracks shorter than the 30s patch
-            # size analyzable (discard mode errors out on them)
-            models['maest'] = predict_maest(
-                graphFilename=genre_path,
-                output=spec['output_node'],
-                lastPatchMode='repeat'
-            )
-        else:
-            models['genre_head'] = TensorflowPredict2D(
-                graphFilename=genre_path,
-                input="serving_default_model_Placeholder",
-                output="PartitionedCall"
-            )
-        with open(meta_path, 'r', encoding='utf-8') as f:
-            models['genre_labels'] = json.load(f)['classes']
-        _log(f"   ✅ Loaded {GENRE_BACKENDS[backend]['label']} — {len(models['genre_labels'])} genre classes")
-
-    if use_custom:
-        models['custom'] = load_custom_model(cfg['custom_model_path'])
-        _log(f"   ✅ Loaded custom genre model '{models['custom']['name']}' "
-             f"({len(models['custom']['classes'])} classes: {', '.join(models['custom']['classes'])})")
-
-    if cfg['enable_moods']:
-        mood_path = model_path(MOOD_MODEL_FILE, model_dir)
-        if os.path.isfile(mood_path):
-            models['mood'] = TensorflowPredict2D(
-                graphFilename=mood_path,
-                input="model/Placeholder",
-                output="model/Sigmoid"
-            )
-            with open(model_path(MOOD_METADATA_FILE, model_dir), 'r', encoding='utf-8') as f:
-                models['mood_labels'] = json.load(f)['classes']
-            _log(f"   ✅ Loaded {len(models['mood_labels'])} mood classes")
-        else:
-            _log("   ⚠️  Mood model not found — continuing without mood analysis")
-
-    return models
-
-
-def analyze_audio(models, audio, cfg):
-    """Run all enabled predictions on a loaded audio buffer.
-
-    Args:
-        models: dict from load_analysis_models()
-        audio: mono 16kHz float32 numpy array
-        cfg: dict from Config.to_analysis_dict()
-
-    Returns:
-        results dict (genres/formatted_genres/moods/... as consumed by
-        TagWriter and the loggers)
-    """
-    results = {}
-
-    embeddings = None
-    if models.get('embedding') is not None:
-        embeddings = models['embedding'](audio)
-
-    if cfg['enable_genres']:
-        genres = []
-
-        # Built-in genre model (Discogs-400 head or MAEST-519)
-        activations = None
-        if models.get('maest') is not None:
-            predictions = models['maest'](audio)
-            predictions = np.reshape(predictions, (-1, np.shape(predictions)[-1]))
-            activations = np.mean(predictions, axis=0)
-        elif models.get('genre_head') is not None:
-            predictions = models['genre_head'](embeddings)
-            activations = np.mean(predictions, axis=0)
-
-        if activations is not None:
-            genre_labels = models['genre_labels']
-            top_n = cfg['top_n_genres']
-            top_indices = np.argsort(activations)[::-1][:top_n * 2]
-            for idx in top_indices:
-                if len(genres) >= top_n:
-                    break
-                if activations[idx] >= cfg['genre_threshold']:
-                    genres.append({
-                        'label': genre_labels[idx],
-                        'confidence': float(activations[idx])
-                    })
-
-            # If no genres pass threshold, take top 1 anyway
-            if not genres:
-                top_idx = int(np.argmax(activations))
-                genres.append({
-                    'label': genre_labels[top_idx],
-                    'confidence': float(activations[top_idx])
-                })
-
-            # Store all genre activations for logging
-            all_top = np.argsort(activations)[::-1][:10]
-            results['all_genres_debug'] = [
-                (genre_labels[idx], float(activations[idx])) for idx in all_top
-            ]
-
-        # Custom user-trained genres (Amapiano, Gqom, ...) — additive, ranked
-        # first because they are the most specific
-        if models.get('custom') is not None and embeddings is not None:
-            ranked = predict_custom_genres(models['custom'], embeddings)
-            results['all_custom_debug'] = ranked
-            best_label, best_prob = ranked[0]
-            if (best_label.lower() not in CUSTOM_IGNORE_CLASSES
-                    and best_prob >= cfg['custom_threshold']):
-                results['custom_genres'] = [{'label': best_label, 'confidence': float(best_prob)}]
-                genres.insert(0, results['custom_genres'][0])
-
-        kept, formatted = apply_genre_map(genres, cfg['genre_format'], cfg.get('genre_map'))
-        results['genres'] = kept
-        results['formatted_genres'] = formatted
-
-    if models.get('mood') is not None:
-        mood_predictions = models['mood'](embeddings)
-        mood_activations = np.mean(mood_predictions, axis=0)
-        mood_labels = models['mood_labels']
-
-        results['mood_debug_stats'] = (
-            float(np.max(mood_activations)),
-            float(np.mean(mood_activations)),
-        )
-
-        moods = []
-        for idx, activation in enumerate(mood_activations):
-            if activation >= cfg['mood_threshold']:
-                moods.append({
-                    'label': mood_labels[idx],
-                    'confidence': float(activation)
-                })
-        moods = sorted(moods, key=lambda x: x['confidence'], reverse=True)[:5]
-        results['moods'] = moods
-        results['formatted_moods'] = [format_mood_tag(m['label']) for m in moods]
-        results['all_moods_debug'] = sorted(
-            [(mood_labels[idx], float(mood_activations[idx]))
-             for idx in range(len(mood_activations))],
-            key=lambda x: x[1], reverse=True
-        )
-
-    return results
-
-
-def load_audio_for_analysis(filepath, max_audio_duration):
-    """Load a file as 16kHz mono and cap it to the configured duration"""
-    from essentia.standard import MonoLoader
-
-    audio = MonoLoader(
-        filename=str(filepath),
-        sampleRate=16000,
-        resampleQuality=1
-    )()
-    max_samples = int(max_audio_duration * 16000) if max_audio_duration != float('inf') else 0
-    if max_samples and len(audio) > max_samples:
-        audio = audio[:max_samples]
-    return audio
-
-
-class EssentiaAnalyzer:
-    """Analyze audio files with Essentia models (sequential mode)"""
-
-    def __init__(self, config, logger):
-        self.config = config
-        self.logger = logger
-        self.cfg = config.to_analysis_dict()
-
-        logger.log("\n🔄 Loading models...")
-
-        if not config.enable_genres:
-            logger.log("   ⏭️  Genre analysis disabled by user")
-        if not config.enable_moods:
-            logger.log("   ⏭️  Mood analysis disabled by user")
-
-        self.models = load_analysis_models(MODEL_DIR, self.cfg, log=logger.log)
-
-        logger.log("   ✅ Models loaded successfully!\n")
-
-    def analyze_file(self, filepath):
-        """Analyze a single audio file"""
-        try:
-            audio = load_audio_for_analysis(filepath, self.config.max_audio_duration)
-            results = analyze_audio(self.models, audio, self.cfg)
-
-            if results.get('mood_debug_stats'):
-                max_mood, mean_mood = results['mood_debug_stats']
-                self.logger.log(
-                    f"     [MOOD DEBUG] Max: {max_mood:.4f}, Mean: {mean_mood:.4f}, "
-                    f"Threshold: {self.config.mood_threshold:.4f}",
-                    console=False
-                )
-
-            return results
-
-        except Exception as e:
-            self.logger.log(f"     ⚠️  Error analyzing: {e}")
-            return None
-
-
-class TagWriter:
-    """Write analysis results to audio file tags"""
-    
-    def __init__(self, config, logger):
-        self.config = config
-        self.logger = logger
-    
-    def write_tags(self, filepath, results):
-        """Write genre/mood to file tags"""
-        if self.config.dry_run:
-            tag_info = []
-            if self.config.enable_genres and results.get('formatted_genres'):
-                tag_info.append(f"Genres: {', '.join(results['formatted_genres'])}")
-            if self.config.enable_moods and results.get('formatted_moods'):
-                tag_info.append(f"Moods: {', '.join(results['formatted_moods'][:3])}")
-            self.logger.log(f"     [DRY RUN] Would write: {' | '.join(tag_info)}")
-            return
-        
-        try:
-            file_ext = filepath.suffix.lower()
-            
-            if file_ext == '.flac':
-                self._write_flac(filepath, results)
-            elif file_ext == '.mp3':
-                self._write_mp3(filepath, results)
-            elif file_ext in ('.ogg', '.oga'):
-                self._write_ogg(filepath, results)
-            elif file_ext == '.opus':
-                self._write_opus(filepath, results)
-            elif file_ext in ('.m4a', '.m4b', '.mp4', '.aac'):
-                self._write_mp4(filepath, results)
-            elif file_ext == '.wma':
-                self._write_wma(filepath, results)
-            elif file_ext in ('.aiff', '.aif'):
-                self._write_aiff(filepath, results)
-            elif file_ext in ('.wav', '.dsf'):
-                self._write_id3_generic(filepath, results)
-            elif file_ext in ('.wv', '.ape', '.mpc', '.mp+'):
-                self._write_apev2(filepath, results)
-            else:
-                self.logger.log(f"     ⚠️  Unsupported format: {file_ext}")
-                
-        except Exception as e:
-            self.logger.log(f"     ⚠️  Error writing tags: {e}")
-    
-    def _write_flac(self, filepath, results):
-        """Write to FLAC tags (Vorbis comments)"""
-        audio = FLAC(filepath)
-        tags_written = self._write_vorbis_comments(audio, results)
-        if tags_written:
-            audio.save()
-            self.logger.log(f"     ✅ Written tags: {', '.join(tags_written)}", console=False)
-    
-    def _write_mp3(self, filepath, results):
-        """Write to MP3 ID3 tags"""
-        try:
-            audio = ID3(filepath)
-        except Exception:
-            audio = ID3()
-        self._write_id3_tags(audio, results)
-        audio.save(filepath)
-    
-    def _write_vorbis_comments(self, audio, results):
-        """Shared writer for Vorbis-comment-based formats (FLAC, OGG, Opus)"""
-        tags_written = []
-        
-        if self.config.enable_genres and results.get('formatted_genres'):
-            if self.config.overwrite_existing or 'GENRE' not in audio:
-                genre_str = '; '.join(results['formatted_genres'])
-                audio['GENRE'] = genre_str
-                tags_written.append(f"GENRE={genre_str}")
-                
-                if self.config.write_confidence_tags and results.get('genres'):
-                    genre_details = [f"{g['label']}: {g['confidence']:.2%}" for g in results['genres']]
-                    confidence_str = ', '.join(genre_details)
-                    audio['ESSENTIA_GENRE'] = f"Essentia: {confidence_str}"
-                    tags_written.append(f"ESSENTIA_GENRE={confidence_str}")
-            else:
-                self.logger.log("     ⏭️  Skipping genres (already has GENRE tag)")
-        
-        if self.config.enable_moods and results.get('formatted_moods'):
-            if self.config.overwrite_existing or 'MOOD' not in audio:
-                mood_str = '; '.join(results['formatted_moods'][:3])
-                audio['MOOD'] = mood_str
-                tags_written.append(f"MOOD={mood_str}")
-                
-                if self.config.write_confidence_tags and results.get('moods'):
-                    mood_details = [f"{m['label']}: {m['confidence']:.2%}" for m in results['moods'][:3]]
-                    mood_conf_str = ', '.join(mood_details)
-                    audio['ESSENTIA_MOOD'] = f"Essentia: {mood_conf_str}"
-                    tags_written.append(f"ESSENTIA_MOOD={mood_conf_str}")
-            else:
-                self.logger.log("     ⏭️  Skipping moods (already has MOOD tag)")
-        
-        return tags_written
-    
-    def _write_ogg(self, filepath, results):
-        """Write to OGG Vorbis tags"""
-        audio = OggVorbis(filepath)
-        tags_written = self._write_vorbis_comments(audio, results)
-        if tags_written:
-            audio.save()
-            self.logger.log(f"     ✅ Written tags: {', '.join(tags_written)}", console=False)
-    
-    def _write_opus(self, filepath, results):
-        """Write to Opus tags"""
-        audio = OggOpus(filepath)
-        tags_written = self._write_vorbis_comments(audio, results)
-        if tags_written:
-            audio.save()
-            self.logger.log(f"     ✅ Written tags: {', '.join(tags_written)}", console=False)
-    
-    def _write_mp4(self, filepath, results):
-        """Write to MP4/M4A/AAC tags (iTunes-style atoms)"""
-        audio = MP4(filepath)
-        tags_written = []
-        
-        if self.config.enable_genres and results.get('formatted_genres'):
-            has_existing = '\xa9gen' in audio.tags if audio.tags else False
-            if self.config.overwrite_existing or not has_existing:
-                genre_str = '; '.join(results['formatted_genres'])
-                audio['\xa9gen'] = [genre_str]
-                tags_written.append(f"genre={genre_str}")
-                
-                if self.config.write_confidence_tags and results.get('genres'):
-                    genre_details = [f"{g['label']}: {g['confidence']:.2%}" for g in results['genres']]
-                    confidence_str = ', '.join(genre_details)
-                    audio['\xa9cmt'] = [f"Essentia Genre: {confidence_str}"]
-                    tags_written.append(f"comment(genre)={confidence_str}")
-            else:
-                self.logger.log("     ⏭️  Skipping genres (already has genre tag)")
-        
-        if self.config.enable_moods and results.get('formatted_moods'):
-            mood_str = '; '.join(results['formatted_moods'][:3])
-            audio['----:com.apple.iTunes:MOOD'] = [
-                mutagen.mp4.MP4FreeForm(mood_str.encode('utf-8'), dataformat=mutagen.mp4.AtomDataType.UTF8)
-            ]
-            tags_written.append(f"MOOD={mood_str}")
-            
-            if self.config.write_confidence_tags and results.get('moods'):
-                mood_details = [f"{m['label']}: {m['confidence']:.2%}" for m in results['moods'][:3]]
-                mood_conf_str = ', '.join(mood_details)
-                audio['----:com.apple.iTunes:ESSENTIA_MOOD'] = [
-                    mutagen.mp4.MP4FreeForm(mood_conf_str.encode('utf-8'), dataformat=mutagen.mp4.AtomDataType.UTF8)
-                ]
-                tags_written.append(f"ESSENTIA_MOOD={mood_conf_str}")
-        
-        if tags_written:
-            audio.save()
-            self.logger.log(f"     ✅ Written tags: {', '.join(tags_written)}", console=False)
-    
-    def _write_wma(self, filepath, results):
-        """Write to WMA/ASF tags"""
-        audio = ASF(filepath)
-        tags_written = []
-        
-        if self.config.enable_genres and results.get('formatted_genres'):
-            has_existing = 'WM/Genre' in audio if audio.tags else False
-            if self.config.overwrite_existing or not has_existing:
-                genre_str = '; '.join(results['formatted_genres'])
-                audio['WM/Genre'] = genre_str
-                tags_written.append(f"WM/Genre={genre_str}")
-                
-                if self.config.write_confidence_tags and results.get('genres'):
-                    genre_details = [f"{g['label']}: {g['confidence']:.2%}" for g in results['genres']]
-                    confidence_str = ', '.join(genre_details)
-                    audio['ESSENTIA_GENRE'] = f"Essentia: {confidence_str}"
-                    tags_written.append(f"ESSENTIA_GENRE={confidence_str}")
-            else:
-                self.logger.log("     ⏭️  Skipping genres (already has genre tag)")
-        
-        if self.config.enable_moods and results.get('formatted_moods'):
-            mood_str = '; '.join(results['formatted_moods'][:3])
-            audio['WM/Mood'] = mood_str
-            tags_written.append(f"WM/Mood={mood_str}")
-            
-            if self.config.write_confidence_tags and results.get('moods'):
-                mood_details = [f"{m['label']}: {m['confidence']:.2%}" for m in results['moods'][:3]]
-                mood_conf_str = ', '.join(mood_details)
-                audio['ESSENTIA_MOOD'] = f"Essentia: {mood_conf_str}"
-                tags_written.append(f"ESSENTIA_MOOD={mood_conf_str}")
-        
-        if tags_written:
-            audio.save()
-            self.logger.log(f"     ✅ Written tags: {', '.join(tags_written)}", console=False)
-    
-    def _write_aiff(self, filepath, results):
-        """Write to AIFF tags (ID3v2)"""
-        audio = AIFF(filepath)
-        if audio.tags is None:
-            audio.add_tags()
-        self._write_id3_tags(audio.tags, results)
-        audio.save()
-    
-    def _write_id3_generic(self, filepath, results):
-        """Write ID3v2 tags to WAV, DSF, etc. via mutagen.File"""
-        audio = mutagen.File(filepath)
-        if audio is None:
-            self.logger.log("     ⚠️  Could not open file for tagging")
-            return
-        if audio.tags is None:
-            audio.add_tags()
-        self._write_id3_tags(audio.tags, results)
-        audio.save()
-    
-    def _write_id3_tags(self, tags, results):
-        """Shared ID3v2 tag writer used by MP3, AIFF, WAV, DSF"""
-        tags_written = []
-        
-        if self.config.enable_genres and results.get('formatted_genres'):
-            has_existing_genre = bool(tags.getall('TCON'))
-            if self.config.overwrite_existing or not has_existing_genre:
-                genre_str = '; '.join(results['formatted_genres'])
-                tags.delall('TCON')
-                tags.add(TCON(encoding=3, text=genre_str))
-                tags_written.append(f"TCON={genre_str}")
-                
-                if self.config.write_confidence_tags and results.get('genres'):
-                    genre_details = [f"{g['label']}: {g['confidence']:.2%}" for g in results['genres']]
-                    confidence_str = ', '.join(genre_details)
-                    tags.delall('COMM::eng')
-                    tags.add(COMM(
-                        encoding=3,
-                        lang='eng',
-                        desc='Essentia Genre',
-                        text=confidence_str
-                    ))
-                    tags_written.append(f"COMM(genre)={confidence_str}")
-            else:
-                self.logger.log("     ⏭️  Skipping genres (already has GENRE tag)")
-        
-        if self.config.enable_moods and results.get('formatted_moods'):
-            mood_str = '; '.join(results['formatted_moods'][:3])
-            tags.add(COMM(
-                encoding=3,
-                lang='eng',
-                desc='Essentia Mood',
-                text=mood_str
-            ))
-            tags_written.append(f"COMM(mood)={mood_str}")
-        
-        if tags_written:
-            self.logger.log(f"     ✅ Written tags: {', '.join(tags_written)}", console=False)
-    
-    def _write_apev2(self, filepath, results):
-        """Write APEv2 tags (WavPack, Monkey's Audio, Musepack)"""
-        try:
-            audio = mutagen.File(filepath)
-            if audio is None:
-                self.logger.log("     ⚠️  Could not open file for tagging")
-                return
-            if audio.tags is None:
-                audio.add_tags()
-        except Exception:
-            self.logger.log("     ⚠️  Could not read/create APEv2 tags")
-            return
-        
-        tags_written = []
-        
-        if self.config.enable_genres and results.get('formatted_genres'):
-            has_existing = 'Genre' in audio.tags
-            if self.config.overwrite_existing or not has_existing:
-                genre_str = '; '.join(results['formatted_genres'])
-                audio.tags['Genre'] = genre_str
-                tags_written.append(f"Genre={genre_str}")
-                
-                if self.config.write_confidence_tags and results.get('genres'):
-                    genre_details = [f"{g['label']}: {g['confidence']:.2%}" for g in results['genres']]
-                    confidence_str = ', '.join(genre_details)
-                    audio.tags['Essentia Genre'] = f"Essentia: {confidence_str}"
-                    tags_written.append(f"Essentia Genre={confidence_str}")
-            else:
-                self.logger.log("     ⏭️  Skipping genres (already has Genre tag)")
-        
-        if self.config.enable_moods and results.get('formatted_moods'):
-            mood_str = '; '.join(results['formatted_moods'][:3])
-            audio.tags['Mood'] = mood_str
-            tags_written.append(f"Mood={mood_str}")
-            
-            if self.config.write_confidence_tags and results.get('moods'):
-                mood_details = [f"{m['label']}: {m['confidence']:.2%}" for m in results['moods'][:3]]
-                mood_conf_str = ', '.join(mood_details)
-                audio.tags['Essentia Mood'] = f"Essentia: {mood_conf_str}"
-                tags_written.append(f"Essentia Mood={mood_conf_str}")
-        
-        if tags_written:
-            audio.save()
-            self.logger.log(f"     ✅ Written tags: {', '.join(tags_written)}", console=False)
-
-
-def has_existing_tags(filepath, enable_genres, enable_moods):
-    """Quick check if file already has genre/mood tags (avoids expensive analysis)."""
-    try:
-        audio = mutagen.File(filepath)
-        if audio is None or audio.tags is None:
-            return False
-
-        ext = Path(filepath).suffix.lower()
-        has_genre = False
-        has_mood = False
-
-        if ext in ('.flac', '.ogg', '.oga', '.opus'):
-            has_genre = 'GENRE' in audio
-            has_mood = 'MOOD' in audio
-        elif ext in ('.mp3', '.aiff', '.aif', '.wav', '.dsf'):
-            tags = audio.tags
-            if tags:
-                has_genre = bool(tags.getall('TCON'))
-                has_mood = any(
-                    getattr(c, 'desc', '') == 'Essentia Mood'
-                    for c in tags.getall('COMM')
-                )
-        elif ext in ('.m4a', '.m4b', '.mp4', '.aac'):
-            has_genre = '\xa9gen' in audio
-            has_mood = '----:com.apple.iTunes:MOOD' in audio
-        elif ext == '.wma':
-            has_genre = 'WM/Genre' in audio
-            has_mood = 'WM/Mood' in audio
-        elif ext in ('.wv', '.ape', '.mpc', '.mp+'):
-            tags = audio.tags or {}
-            has_genre = 'Genre' in tags
-            has_mood = 'Mood' in tags
-
-        if enable_genres and enable_moods:
-            return has_genre and has_mood
-        elif enable_genres:
-            return has_genre
-        elif enable_moods:
-            return has_mood
-        return False
-    except Exception:
-        return False
-
-
-# ---------------------------------------------------------------------------
-# Multiprocessing worker functions
-# ---------------------------------------------------------------------------
-_worker_models = None
-
-
-def _init_worker(model_dir, config_dict):
-    """Initializer for each worker process — loads TF models once per worker."""
-    global _worker_models
-
-    # Limit TF threading per worker to avoid oversubscription
-    os.environ['TF_NUM_INTER_OP_PARALLELISM_THREADS'] = '1'
-    os.environ['TF_NUM_INTRA_OP_PARALLELISM_THREADS'] = '1'
-    os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
-
-    import essentia as _ess
-    _ess.log.warningActive = False
-    _ess.log.infoActive = False
-
-    _worker_models = load_analysis_models(model_dir, config_dict)
-
-
-def _worker_process_file(args):
-    """Analyze a single file in a worker process. Returns results dict."""
-    filepath_str, config_dict = args
-    filepath = Path(filepath_str)
-
-    try:
-        # Early skip: check existing tags before expensive analysis
-        if not config_dict['overwrite_existing'] and not config_dict['dry_run']:
-            if has_existing_tags(filepath, config_dict['enable_genres'], config_dict['enable_moods']):
-                return {'filepath': filepath_str, 'status': 'skipped'}
-
-        audio = load_audio_for_analysis(filepath_str, config_dict['max_audio_duration'])
-        results = analyze_audio(_worker_models, audio, config_dict)
-
-        return {'filepath': filepath_str, 'status': 'success', 'results': results}
-
-    except Exception as e:
-        return {'filepath': filepath_str, 'status': 'error', 'error': str(e)}
-
-
-def scan_library(root_path, analyzer, tag_writer, config, logger):
-    """Recursively scan and process music library"""
-    root = Path(root_path)
-    
-    logger.log("\n🔍 Scanning for audio files...")
-    audio_files = sorted(
-        [f for f in root.rglob('*') if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS]
+    p.add_argument(
+        "paths", nargs="*", type=Path, help="Files or library directories, before --models"
     )
-    
-    if not audio_files:
-        logger.log("❌ No audio files found in this directory!")
-        return
-    
-    logger.log(f"🎵 Found {len(audio_files)} audio files")
-    logger.log(f"{'=' * 70}\n")
-    
-    if config.workers > 1 and len(audio_files) > 1:
-        _scan_parallel(audio_files, root, tag_writer, config, logger)
-    else:
-        _scan_sequential(audio_files, root, analyzer, tag_writer, config, logger)
-
-
-def _log_file_results(results, config, logger):
-    """Log analysis results for a single file to console and log file."""
-    if config.enable_genres:
-        if results.get('custom_genres'):
-            custom_list = [f"{g['label']} ({g['confidence']:.1%})" for g in results['custom_genres']]
-            logger.log(f"     🎯 Custom: {', '.join(custom_list)}")
-        if results.get('genres'):
-            genre_list = [f"{g['label']} ({g['confidence']:.1%})" for g in results['genres']]
-            logger.log(f"     🎸 Raw: {', '.join(genre_list)}")
-        if results.get('formatted_genres'):
-            logger.log(f"     🎸 Formatted: {', '.join(results['formatted_genres'])}")
-
-    if config.enable_moods:
-        if results.get('moods'):
-            mood_list = [f"{m['label']} ({m['confidence']:.1%})" for m in results['moods'][:3]]
-            logger.log(f"     😊 Raw: {', '.join(mood_list)}")
-        if results.get('formatted_moods'):
-            logger.log(f"     😊 Formatted: {', '.join(results['formatted_moods'][:3])}")
-        elif results.get('moods') is not None and len(results.get('moods', [])) == 0:
-            logger.log(f"     😊 Moods: None above threshold ({config.mood_threshold:.2%})")
-
-    if config.verbose and results.get('all_genres_debug'):
-        top_5 = ', '.join([f"{label} ({conf:.1%})" for label, conf in results['all_genres_debug'][:5]])
-        logger.log(f"     📊 Top 5 genres: {top_5}", console=False)
-
-
-def _log_summary(processed, errors, skipped, logger):
-    """Print and log the final summary."""
-    logger.log(f"\n{'=' * 70}")
-    logger.log(f"📊 SUMMARY")
-    logger.log(f"{'=' * 70}")
-    logger.log(f"✅ Processed: {processed}")
-    logger.log(f"❌ Errors: {errors}")
-    logger.log(f"⏭️  Skipped: {skipped}")
-    logger.log_summary(processed, errors, skipped)
-
-
-def _scan_sequential(audio_files, root, analyzer, tag_writer, config, logger):
-    """Process files one at a time (single-worker mode)."""
-    processed = 0
-    skipped = 0
-    errors = 0
-    total = len(audio_files)
-    
-    for i, filepath in enumerate(audio_files, 1):
-        try:
-            relative_path = filepath.relative_to(root)
-        except ValueError:
-            relative_path = filepath.name
-        
-        # Early skip: avoid expensive analysis if tags already exist
-        if not config.overwrite_existing and not config.dry_run:
-            if has_existing_tags(filepath, config.enable_genres, config.enable_moods):
-                logger.log(f"[{i}/{total}] ⏭️  {relative_path} (already tagged)")
-                skipped += 1
-                logger.log("")
-                continue
-        
-        logger.log(f"[{i}/{total}] {relative_path}")
-        
-        results = analyzer.analyze_file(filepath)
-        
-        if results:
-            _log_file_results(results, config, logger)
-            logger.log_analysis(filepath, results, relative_path)
-            tag_writer.write_tags(filepath, results)
-            
-            if not config.dry_run:
-                logger.log("     ✅ Tags written")
-            
-            processed += 1
-        else:
-            errors += 1
-        
-        logger.log("")
-    
-    _log_summary(processed, errors, skipped, logger)
-
-
-def _scan_parallel(audio_files, root, tag_writer, config, logger):
-    """Process files using a multiprocessing pool for parallel analysis."""
-    num_workers = min(config.workers, len(audio_files))
-    logger.log(f"⚡ Using {num_workers} parallel workers\n")
-    if config.genre_backend == 'maest' and num_workers > 2:
-        logger.log("   ⚠️  The MAEST model is large — each worker needs ~2GB RAM.\n")
-
-    config_dict = config.to_analysis_dict()
-
-    args_list = [(str(f), config_dict) for f in audio_files]
-
-    processed = 0
-    errors = 0
-    skipped = 0
-    total = len(audio_files)
-
-    ctx = multiprocessing.get_context('spawn')
-    with ctx.Pool(
-        processes=num_workers,
-        initializer=_init_worker,
-        initargs=(MODEL_DIR, config_dict)
-    ) as pool:
-        try:
-            for result in pool.imap_unordered(_worker_process_file, args_list):
-                count = processed + errors + skipped + 1
-                filepath = Path(result['filepath'])
-
-                try:
-                    relative_path = filepath.relative_to(root)
-                except ValueError:
-                    relative_path = filepath.name
-
-                if result['status'] == 'skipped':
-                    logger.log(f"[{count}/{total}] ⏭️  {relative_path} (already tagged)")
-                    skipped += 1
-                elif result['status'] == 'error':
-                    logger.log(f"[{count}/{total}] ❌ {relative_path}: {result.get('error', 'unknown')}")
-                    errors += 1
-                else:
-                    results = result['results']
-                    logger.log(f"[{count}/{total}] {relative_path}")
-                    _log_file_results(results, config, logger)
-                    logger.log_analysis(filepath, results, relative_path)
-
-                    # Write tags in main process (safe, sequential I/O)
-                    tag_writer.write_tags(filepath, results)
-
-                    if not config.dry_run:
-                        logger.log("     ✅ Tags written")
-
-                    processed += 1
-
-                logger.log("")
-        except KeyboardInterrupt:
-            logger.log("\n⚠️  Interrupted — terminating workers...")
-            pool.terminate()
-            pool.join()
-
-    _log_summary(processed, errors, skipped, logger)
-
-
-def _read_key():
-    """Read a single keypress, returning special keys as names.
-    Returns: str - single char or 'up', 'down', 'enter', 'backspace', 'q'
-    """
-    if platform.system() == 'Windows':
-        import msvcrt
-        ch = msvcrt.getwch()
-        if ch in ('\r', '\n'):
-            return 'enter'
-        if ch == '\x08' or ch == '\x7f':
-            return 'backspace'
-        if ch in ('\x00', '\xe0'):  # special key prefix on Windows
-            ch2 = msvcrt.getwch()
-            if ch2 == 'H':
-                return 'up'
-            if ch2 == 'P':
-                return 'down'
-            return None
-        return ch
-    else:
-        import tty
-        import termios
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
-        try:
-            tty.setraw(fd)
-            ch = sys.stdin.read(1)
-            if ch == '\r' or ch == '\n':
-                return 'enter'
-            if ch == '\x7f' or ch == '\x08':
-                return 'backspace'
-            if ch == '\x1b':  # escape sequence
-                ch2 = sys.stdin.read(1)
-                if ch2 == '[':
-                    ch3 = sys.stdin.read(1)
-                    if ch3 == 'A':
-                        return 'up'
-                    if ch3 == 'B':
-                        return 'down'
-                return None
-            return ch
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
-
-
-def _clear_lines(n):
-    """Move cursor up n lines and clear them."""
-    for _ in range(n):
-        sys.stdout.write('\x1b[A')   # move up
-        sys.stdout.write('\x1b[2K')  # clear line
-    sys.stdout.flush()
-
-
-def browse_directory(start_path):
-    """Interactive directory browser with arrow-key navigation and multi-select.
-    
-    Args:
-        start_path: Root directory to start browsing from
-    
-    Returns:
-        list[str] - one or more selected directory paths, or None if cancelled
-    """
-    current_path = Path(start_path)
-    selected_idx = 0
-    page_size = 15
-    scroll_offset = 0
-    selected_set = []  # ordered list of selected folder paths (str)
-    
-    while True:
-        # Get subdirectories of current path
-        try:
-            subdirs = sorted(
-                [d for d in current_path.iterdir() if d.is_dir()],
-                key=lambda d: d.name.lower()
-            )
-        except PermissionError:
-            print("\n   ⚠️  Permission denied. Going back...")
-            current_path = current_path.parent
-            selected_idx = 0
-            scroll_offset = 0
-            continue
-        
-        # Build menu items
-        items = []
-        if selected_set:
-            action_label = f"✅ DONE — {len(selected_set)} folder(s) selected"
-        else:
-            action_label = "✅ SELECT THIS FOLDER"
-        items.append((action_label, 'select'))
-        if current_path != Path(start_path):
-            items.append(('⬆️  ../ (go up)', 'up'))
-        for d in subdirs:
-            marker = " [✓]" if str(d) in selected_set else ""
-            items.append((f"📁 {d.name}{marker}", str(d)))
-        
-        # Clamp selection
-        if selected_idx >= len(items):
-            selected_idx = len(items) - 1
-        if selected_idx < 0:
-            selected_idx = 0
-        
-        # Adjust scroll so selected item is visible
-        if selected_idx < scroll_offset:
-            scroll_offset = selected_idx
-        if selected_idx >= scroll_offset + page_size:
-            scroll_offset = selected_idx - page_size + 1
-        
-        visible_items = items[scroll_offset:scroll_offset + page_size]
-        
-        # Render
-        lines = []
-        rel_path = str(current_path)
-        try:
-            rel_path = str(current_path.relative_to(start_path))
-            if rel_path == '.':
-                rel_path = '(library root)'
-            else:
-                rel_path = f"/{rel_path}"
-        except ValueError:
-            pass
-        
-        lines.append(f"\n   📂 Browsing: {rel_path}")
-        lines.append(f"   📍 Full path: {current_path}")
-        lines.append("   ↑↓ navigate | Enter = open folder | Space = select/deselect | 'q' cancel")
-        lines.append("   " + "─" * 50)
-        
-        for i, (label, _action) in enumerate(visible_items):
-            global_idx = i + scroll_offset
-            if global_idx == selected_idx:
-                lines.append(f"   ▶ {label}")
-            else:
-                lines.append(f"     {label}")
-        
-        if scroll_offset > 0:
-            lines.append(f"   ↑ ({scroll_offset} more above)")
-        remaining_below = len(items) - scroll_offset - page_size
-        if remaining_below > 0:
-            lines.append(f"   ↓ ({remaining_below} more below)")
-        
-        lines.append("")
-        
-        output = '\n'.join(lines)
-        sys.stdout.write(output)
-        sys.stdout.flush()
-        
-        # Read key
-        key = _read_key()
-        
-        # Clear the rendered block before re-rendering
-        line_count = len(lines)
-        _clear_lines(line_count)
-        
-        if key == 'up':
-            if selected_idx > 0:
-                selected_idx -= 1
-        elif key == 'down':
-            if selected_idx < len(items) - 1:
-                selected_idx += 1
-        elif key == ' ':
-            # Space toggles selection on a folder item (not on 'select' or 'up')
-            _label, action = items[selected_idx]
-            if action not in ('select', 'up'):
-                if action in selected_set:
-                    selected_set.remove(action)
-                else:
-                    selected_set.append(action)
-        elif key == 'enter':
-            _label, action = items[selected_idx]
-            if action == 'select':
-                if selected_set:
-                    return selected_set  # multi-select confirmed
-                else:
-                    return [str(current_path)]  # single: current folder
-            elif action == 'up':
-                current_path = current_path.parent
-                selected_idx = 0
-                scroll_offset = 0
-            else:
-                # Navigate into subfolder
-                current_path = Path(action)
-                selected_idx = 0
-                scroll_offset = 0
-        elif key == 'q':
-            return None
-        elif key == 'backspace':
-            if current_path != Path(start_path):
-                current_path = current_path.parent
-                selected_idx = 0
-                scroll_offset = 0
-
-
-def get_music_path(config):
-    """Prompt user for music directory path, with optional library browsing"""
-    print("\n" + "=" * 70)
-    print("🎸 ESSENTIA MUSIC TAGGER - INTERACTIVE MODE")
-    print("=" * 70)
-    print("\nThis tool will recursively analyze ALL audio files")
-    print("in the directory you specify and its subdirectories.\n")
-    
-    library_path = config.default_library_path
-    
-    if library_path and not os.path.isdir(library_path):
-        print(f"⚠️  Default library path no longer exists: {library_path}")
-        library_path = None
-        print()
-    
-    if not library_path:
-        # No library path set yet — offer to set one now
-        print("💡 TIP: You can set a default library path for quick access on future runs.")
-        set_now = input("   Set a default library path now? [y/N]: ").strip().lower()
-        if set_now in ('y', 'yes'):
-            new_path = input("   Enter library path: ").strip().strip('\'"')
-            new_path = os.path.expanduser(new_path)
-            if os.path.isdir(new_path):
-                saved = load_settings()
-                saved['default_library_path'] = new_path
-                save_settings(saved)
-                config.default_library_path = new_path
-                library_path = new_path
-                print(f"   ✅ Library path saved: {library_path}")
-            else:
-                print(f"   ❌ Path does not exist: {new_path}")
-        print()
-    
-    # Show library scan options if a library path is known
-    if library_path and os.path.isdir(library_path):
-        print(f"📚 Default library: {library_path}")
-        print()
-        print("How would you like to choose the scan path?")
-        print("   1 = Scan entire library (default)")
-        print("   2 = Browse & select a folder within library")
-        print("   3 = Enter a custom path")
-        print("   4 = Change/clear default library path")
-        print()
-        while True:
-            choice = input("Select option [1]: ").strip()
-            if choice in ('', '1'):
-                path = Path(library_path)
-                audio_count = sum(1 for f in path.rglob('*') if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS)
-                print(f"\n📂 Directory: {path}")
-                print(f"🎵 Found ~{audio_count} audio files")
-                confirm = input("\nProceed with this directory? [Y/n]: ").strip().lower()
-                if confirm in ('', 'y', 'yes'):
-                    return [str(path)]
-                else:
-                    print("Cancelled.\n")
-                    continue
-            elif choice == '2':
-                print("\n📂 Opening folder browser...")
-                selected = browse_directory(library_path)  # list[str] or None
-                if selected:
-                    total_audio = sum(
-                        1 for p in selected
-                        for f in Path(p).rglob('*')
-                        if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS
-                    )
-                    if len(selected) == 1:
-                        print(f"\n📂 Selected: {selected[0]}")
-                    else:
-                        print(f"\n📂 Selected {len(selected)} folders:")
-                        for p in selected:
-                            print(f"   • {p}")
-                    print(f"🎵 Found ~{total_audio} audio files")
-                    confirm = input("\nProceed with this selection? [Y/n]: ").strip().lower()
-                    if confirm in ('', 'y', 'yes'):
-                        return selected
-                    else:
-                        print("Cancelled. Let's try again.\n")
-                        continue
-                else:
-                    print("\nBrowsing cancelled. Let's try again.\n")
-                    continue
-            elif choice == '3':
-                break  # Fall through to manual path entry
-            elif choice == '4':
-                print(f"\n   Current: {library_path}")
-                print("   c = Change path  |  x = Clear/remove  |  Enter = Cancel")
-                mgmt = input("   Action: ").strip().lower()
-                if mgmt == 'c':
-                    new_path = input("   New library path: ").strip().strip('\'\'"')
-                    new_path = os.path.expanduser(new_path)
-                    if os.path.isdir(new_path):
-                        s = load_settings()
-                        s['default_library_path'] = new_path
-                        save_settings(s)
-                        config.default_library_path = new_path
-                        library_path = new_path
-                        print(f"   ✅ Saved: {library_path}")
-                    else:
-                        print(f"   ❌ Does not exist: {new_path}")
-                elif mgmt == 'x':
-                    s = load_settings()
-                    s.pop('default_library_path', None)
-                    save_settings(s)
-                    config.default_library_path = None
-                    print("   ✅ Library path cleared")
-                    break  # Fall through to manual path entry
-                print()
-                continue
-            else:
-                print("   ⚠️  Please enter 1, 2, 3, or 4")
-    
-    # Manual path entry (original flow)
-    print("Example paths:")
-    print("  • /srv/.../Music/Sources/Clean/2Pac")
-    print("  • /srv/.../Music/Sources/Clean/2Pac/Me Against the World")
-    print("  • /srv/.../Music/Sources/Clean")
-    print()
-    
-    while True:
-        path_input = input("Enter the path to analyze (or 'q' to quit): ").strip()
-        
-        if path_input.lower() in ['q', 'quit', 'exit']:
-            print("👋 Exiting...")
-            sys.exit(0)
-        
-        # Expand ~ and handle quotes
-        path_input = path_input.strip('\'"')
-        path = Path(os.path.expanduser(path_input))
-        
-        if not path.exists():
-            print(f"❌ Path does not exist: {path}")
-            print("Please try again.\n")
-            continue
-        
-        if not path.is_dir():
-            print(f"❌ Path is not a directory: {path}")
-            print("Please try again.\n")
-            continue
-        
-        # Preview what will be scanned
-        sample_files = list(path.rglob('*'))
-        audio_count = sum(1 for f in sample_files if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS)
-        
-        print(f"\n📂 Directory: {path}")
-        print(f"🎵 Found ~{audio_count} audio files")
-        
-        confirm = input("\nProceed with this directory? [Y/n]: ").strip().lower()
-        if confirm in ['', 'y', 'yes']:
-            return [str(path)]
-        else:
-            print("Cancelled. Let's try again.\n")
-
-
-def get_int_input(prompt, default, min_val=None, max_val=None):
-    """Get integer input with validation"""
-    while True:
-        user_input = input(f"{prompt} [{default}]: ").strip()
-        if not user_input:
-            return default
-        try:
-            value = int(user_input)
-            if min_val is not None and value < min_val:
-                print(f"   ⚠️  Must be at least {min_val}")
-                continue
-            if max_val is not None and value > max_val:
-                print(f"   ⚠️  Must be at most {max_val}")
-                continue
-            return value
-        except ValueError:
-            print("   ⚠️  Please enter a valid number")
-
-
-def get_float_input(prompt, default, min_val=None, max_val=None):
-    """Get float input with validation"""
-    while True:
-        user_input = input(f"{prompt} [{default}]: ").strip()
-        if not user_input:
-            return default
-        try:
-            value = float(user_input)
-            if min_val is not None and value < min_val:
-                print(f"   ⚠️  Must be at least {min_val}")
-                continue
-            if max_val is not None and value > max_val:
-                print(f"   ⚠️  Must be at most {max_val}")
-                continue
-            return value
-        except ValueError:
-            print("   ⚠️  Please enter a valid number")
-
-
-def get_yes_no(prompt, default=True):
-    """Get yes/no input"""
-    default_str = "Y/n" if default else "y/N"
-    user_input = input(f"{prompt} [{default_str}]: ").strip().lower()
-    if not user_input:
-        return default
-    return user_input in ['y', 'yes']
-
-
-def configure_settings():
-    """Interactive configuration"""
-    config = Config()
-    
-    # Load saved settings
-    saved = load_settings()
-    config.default_library_path = saved.get('default_library_path')
-    
-    print("\n" + "=" * 70)
-    print("⚙️  CONFIGURATION")
-    print("=" * 70)
-    print("\nPress Enter to accept defaults shown in [brackets]\n")
-
-    # Dry run mode
-    print("─" * 70)
-    print("🧪 DRY RUN MODE")
-    print("   Test mode - analyzes files but doesn't write tags")
-    print("   Recommended: Enable for first run to see results")
-    config.dry_run = get_yes_no("Enable dry run mode?", default=True)
-    
-    # Analysis mode
-    print("\n" + "─" * 70)
-    print("🎯 ANALYSIS MODE")
-    print("   What to analyze and tag:")
-    print("   • 1 = Genres & Moods (both)")
-    print("   • 2 = Genres only")
-    print("   • 3 = Moods only")
-    mode_choice = get_int_input("Analysis mode", default=1, min_val=1, max_val=3)
-    config.enable_genres = mode_choice in (1, 2)
-    config.enable_moods = mode_choice in (1, 3)
-    
-    # Genre settings (only if genres enabled)
-    if config.enable_genres:
-        # Genre model backend
-        print("\n" + "─" * 70)
-        print("🧠 GENRE MODEL")
-        print("   Which ML model to use for genre classification:")
-        print("   • 1 = Standard — Discogs-EffNet (fast, 400 genres)")
-        print("   • 2 = MAEST — newer transformer model (519 genres, higher accuracy,")
-        print("         ~10x slower on CPU, needs a one-time 332MB download)")
-        print("         Extra styles include: Footwork, UK Funky, Ghettotech, Glitch Hop,")
-        print("         Kwaito, Trap, Favela Funk, Baltimore Club, Witch House ...")
-        while True:
-            backend_choice = get_int_input("Genre model", default=1, min_val=1, max_val=2)
-            backend = 'effnet' if backend_choice == 1 else 'maest'
-            spec = GENRE_BACKENDS[backend]
-            if os.path.isfile(model_path(spec['genre_model'])):
-                config.genre_backend = backend
-                break
-            print(f"   ❌ Model file not found: {model_path(spec['genre_model'])}")
-            print(f"      Download it first with: bash download_models.sh"
-                  f"{' --maest' if backend == 'maest' else ''}")
-            print("      Or pick the other model.")
-
-        # Custom user-trained genre model (Amapiano, Gqom, Afro House, ...)
-        default_custom = os.path.join(MODEL_DIR, CUSTOM_MODEL_DEFAULT_PREFIX)
-        if resolve_custom_model_path(default_custom):
-            print("\n" + "─" * 70)
-            print("🎯 CUSTOM GENRE MODEL")
-            print(f"   Found a custom genre model at {default_custom}.json")
-            try:
-                with open(default_custom + '.json', 'r', encoding='utf-8') as f:
-                    custom_classes = json.load(f).get('classes', [])
-                print(f"   Genres: {', '.join(custom_classes)}")
-            except (json.JSONDecodeError, IOError):
-                pass
-            if get_yes_no("Use it to tag your custom genres?", default=True):
-                config.custom_model_path = default_custom
-                config.custom_only = get_yes_no(
-                    "Tag ONLY custom genres (skip the built-in genre model)?", default=False
-                )
-
-        print("\n" + "─" * 70)
-        print("🎸 GENRE SETTINGS")
-        print("   How many genre tags to write per song")
-        print("   Recommended: 2-4 genres")
-        print("   • 1 = Only top genre")
-        print("   • 3 = Balanced (good variety)")
-        print("   • 5 = Comprehensive (may include less relevant)")
-        config.top_n_genres = get_int_input("Number of genres to write", default=3, min_val=1, max_val=10)
-        
-        # Genre threshold
-        print("\n   Genre confidence threshold (as percentage)")
-        print("   Only include genres above this confidence level")
-        print("   • 5% = Very inclusive (more genres)")
-        print("   • 15% = Balanced (recommended)")
-        print("   • 25% = Strict (fewer, higher confidence)")
-        print("   • 35% = Very strict (may get 0-1 genres)")
-        threshold_pct = get_float_input("Genre threshold (%)", default=15, min_val=1, max_val=50)
-        config.genre_threshold = threshold_pct / 100.0
-        
-        # Genre formatting
-        print("\n   Genre tag formatting")
-        print("   How to format genre tags like 'Rock---Alternative Rock'")
-        print("   • 1 = 'Rock - Alternative Rock' (parent - child)")
-        print("   • 2 = 'Alternative Rock - Rock' (child - parent)")
-        print("   • 3 = 'Alternative Rock' (child only)")
-        print("   • 4 = 'Rock---Alternative Rock' (raw/no formatting)")
-        format_choice = get_int_input("Genre format", default=1, min_val=1, max_val=4)
-        format_map = {
-            1: 'parent_child',
-            2: 'child_parent',
-            3: 'child_only',
-            4: 'raw'
-        }
-        config.genre_format = format_map[format_choice]
-
-        # Genre alias/hide map (auto-used when present)
-        map_file = os.path.join(MODEL_DIR, GENRE_MAP_DEFAULT_FILE)
-        if os.path.isfile(map_file):
-            try:
-                config.genre_map = load_genre_map(map_file)
-                print(f"\n   🗺️  Using genre map {map_file} "
-                      f"({len(config.genre_map['aliases'])} aliases, "
-                      f"{len(config.genre_map['hide'])} hidden)")
-            except (json.JSONDecodeError, IOError, ValueError) as e:
-                print(f"\n   ⚠️  Ignoring invalid genre map {map_file}: {e}")
-    
-    # Mood settings (only if moods enabled)
-    if config.enable_moods:
-        print("\n" + "─" * 70)
-        print("😊 MOOD SETTINGS")
-        print("   Mood confidence threshold (as percentage)")
-        print("   Note: Mood predictions are typically MUCH lower confidence than genres")
-        print("   Often in the 0.01% - 5% range!")
-        print("   • 0.1% = Very inclusive (will get many moods)")
-        print("   • 0.5% = Inclusive (recommended to start)")
-        print("   • 1% = Balanced")
-        print("   • 3% = Strict (may get few/no moods)")
-        mood_threshold_pct = get_float_input("Mood threshold (%)", default=0.5, min_val=0.01, max_val=20)
-        config.mood_threshold = mood_threshold_pct / 100.0
-    
-    # Write confidence scores
-    print("\n" + "─" * 70)
-    print("📊 CONFIDENCE SCORES")
-    print("   Write confidence percentages to additional tags")
-    print("   Example: 'ESSENTIA_GENRE: Alternative Rock: 32%, Indie Rock: 23%'")
-    config.write_confidence_tags = get_yes_no("Write confidence score tags?", default=True)
-    
-    # Overwrite existing
-    print("\n" + "─" * 70)
-    print("♻️  EXISTING TAGS")
-    print("   What to do if files already have existing tags")
-    print("   • Overwrite: Replace existing tags")
-    print("   • Skip: Leave files with existing tags untouched")
-    config.overwrite_existing = get_yes_no("Overwrite existing tags?", default=False)
-    
-    # Verbose output
-    print("\n" + "─" * 70)
-    print("📢 VERBOSE OUTPUT")
-    print("   Show detailed analysis info (top 10 predictions, etc.)")
-    config.verbose = get_yes_no("Enable verbose output?", default=True)
-    
-    # Parallel processing
-    cpu_count = os.cpu_count() or 2
-    default_workers = max(1, cpu_count // 2)
-    if config.genre_backend == 'maest':
-        # MAEST is a ~332MB model; each worker loads its own copy (~2GB RAM)
-        default_workers = min(2, default_workers)
-    print("\n" + "─" * 70)
-    print("⚡ PARALLEL PROCESSING")
-    print(f"   CPU cores detected: {cpu_count}")
-    print(f"   Using multiple workers speeds up large library scans")
-    print(f"   • 1 = Sequential (one file at a time)")
-    print(f"   • {default_workers} = Recommended")
-    print(f"   • {cpu_count} = Maximum (all cores, high memory usage)")
-    if config.genre_backend == 'maest':
-        print("   ⚠️  MAEST needs ~2GB RAM per worker — keep this low")
-    config.workers = get_int_input("Number of workers", default=default_workers, min_val=1, max_val=cpu_count)
-    
-    return config
-
-
-def display_config_summary(config, music_path):
-    """Display final configuration before processing"""
-    print("\n" + "=" * 70)
-    print("📋 FINAL SETTINGS")
-    print("=" * 70)
-    if isinstance(music_path, list) and len(music_path) > 1:
-        print(f"📂 Target folders ({len(music_path)}):")
-        for p in music_path:
-            print(f"   • {p}")
-    else:
-        target = music_path[0] if isinstance(music_path, list) else music_path
-        print(f"📂 Target directory: {target}")
-    print(f"📁 Model directory: {MODEL_DIR}")
-    if config.default_library_path:
-        print(f"📚 Default library: {config.default_library_path}")
-    
-    if config.enable_genres and config.enable_moods:
-        print(f"\n🎯 Analysis mode: Genres & Moods")
-    elif config.enable_genres:
-        print(f"\n🎯 Analysis mode: Genres only")
-    else:
-        print(f"\n🎯 Analysis mode: Moods only")
-    
-    if config.enable_genres:
-        print(f"\n🎸 Genre Settings:")
-        print(f"   • Genre model: {GENRE_BACKENDS[config.genre_backend]['label']}")
-        if config.custom_model_path:
-            mode = "custom genres only" if config.custom_only else "added to model genres"
-            print(f"   • Custom genre model: {config.custom_model_path} ({mode})")
-        if config.genre_map:
-            print(f"   • Genre map: {len(config.genre_map['aliases'])} aliases, "
-                  f"{len(config.genre_map['hide'])} hidden")
-        print(f"   • Number of genres: {config.top_n_genres}")
-        print(f"   • Confidence threshold: {config.genre_threshold:.2%}")
-        print(f"   • Format style: {config.genre_format}")
-    if config.enable_moods:
-        print(f"\n😊 Mood Settings:")
-        print(f"   • Confidence threshold: {config.mood_threshold:.2%}")
-    print(f"\n📊 Other Settings:")
-    print(f"   • Dry run mode: {config.dry_run}")
-    print(f"   • Write confidence tags: {config.write_confidence_tags}")
-    print(f"   • Overwrite existing: {config.overwrite_existing}")
-    print(f"   • Verbose output: {config.verbose}")
-    print(f"   • Parallel workers: {config.workers}")
-    if config.max_audio_duration < float('inf'):
-        print(f"   • Max audio duration: {int(config.max_audio_duration)}s")
-    else:
-        print(f"   • Max audio duration: unlimited")
-    
-    if config.dry_run:
-        print(f"\n⚠️  DRY RUN MODE - No files will be modified!")
-    else:
-        print(f"\n⚠️  LIVE MODE - Files WILL be modified!")
-    
-    # Set log file path
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    config.log_file = f"essentia_tagger_{timestamp}.log"
-    print(f"\n📝 Log file: {config.log_file}")
-    
-    print("=" * 70 + "\n")
-    
-    if not config.dry_run:
-        confirm = input("Ready to proceed? [Y/n]: ").strip().lower()
-        if confirm not in ['', 'y', 'yes']:
-            print("Cancelled.")
-            sys.exit(0)
-
-
-def parse_arguments():
-    """Parse command-line arguments for automated/non-interactive mode"""
-    parser = argparse.ArgumentParser(
-        description='Analyze music files with Essentia and write genre/mood tags',
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  # Interactive mode (no arguments)
-  python tag_music.py
-  
-  # Automated mode with path
-  python tag_music.py /path/to/music --auto
-  
-  # Automated mode with custom settings
-  python tag_music.py /path/to/music --auto --genres 4 --genre-threshold 20 --mood-threshold 1
-  
-  # Moods only (no genre tagging)
-  python tag_music.py /path/to/music --auto --no-genres
-
-  # Genres only (no mood tagging)
-  python tag_music.py /path/to/music --auto --no-moods
-
-  # Use the bigger/newer MAEST model (519 genres, higher accuracy)
-  python tag_music.py /path/to/music --auto --model maest
-
-  # Add your own trained genres (Amapiano, Gqom, ...) on top of the model
-  python tag_music.py /path/to/music --auto --custom-model ~/essentia_models/custom_genres
-  
-  # Watch a specific file (for file watcher integration)
-  python tag_music.py /path/to/song.flac --auto --single-file
-  
-  # Dry run to test
-  python tag_music.py /path/to/music --auto --dry-run
-
-Genre format styles:
-  parent_child: "Rock - Alternative Rock" (default)
-  child_parent: "Alternative Rock - Rock"
-  child_only:   "Alternative Rock"
-  raw:          "Rock---Alternative Rock"
-"""
+    p.add_argument("--auto", "-a", action="store_true", help="Unattended mode")
+    p.add_argument("--single-file", "-f", action="store_true")
+    p.add_argument("--file-list", type=Path, help="NUL-delimited path list, or one path per line")
+    p.add_argument("--library", type=Path, help="Save a default directory for the folder browser")
+    p.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path(os.getenv("DATA_DIR", "~/.local/share/essentia-tagger")),
     )
-    
-    # Positional argument for path
-    parser.add_argument(
-        'path',
-        nargs='?',
-        help='Path to music file or directory to analyze'
+    p.add_argument("--model-dir", type=Path, default=catalog.MODEL_DIR)
+    p.add_argument("--log-dir", type=Path)
+    p.add_argument("--quiet", "-q", action="store_true")
+    p.add_argument("--list-models", action="store_true")
+    p.add_argument(
+        "--download",
+        nargs="*",
+        metavar="MODEL",
+        help="Download selected model groups and exit. Empty means default.",
     )
-    
-    # Mode flags
-    parser.add_argument(
-        '--auto', '-a',
-        action='store_true',
-        help='Run in automated (non-interactive) mode'
+    p.add_argument(
+        "--models", nargs="+", metavar="ID", help="Exact model list or groups, see --list-models"
     )
-    
-    parser.add_argument(
-        '--single-file', '-f',
-        action='store_true',
-        help='Process a single file instead of directory (for file watcher integration)'
-    )
-    
-    # Genre settings
-    parser.add_argument(
-        '--genres', '-g',
+    p.add_argument("--model", "-m", choices=["effnet", "maest"], help="Primary Discogs backend")
+    p.add_argument("--no-genres", action="store_true")
+    p.add_argument("--no-moods", action="store_true")
+    p.add_argument("--key", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--bpm", choices=["percival", "tempocnn", "both", "none"])
+    p.add_argument("--no-bpm", dest="bpm", action="store_const", const="none")
+    p.add_argument("--bpm-primary", choices=["percival", "tempocnn"], default="percival")
+    p.add_argument("--max-duration", type=int, default=300, help="Seconds per track, 0 for all")
+    p.add_argument(
+        "--workers",
+        "-w",
         type=int,
-        default=3,
-        metavar='N',
-        help='Number of genres to write (default: 3)'
+        default=int(os.getenv("WORKERS", "1")),
+        help="Analysis processes, 0 selects automatically",
     )
-    
-    parser.add_argument(
-        '--genre-threshold', '-gt',
-        type=float,
-        default=15.0,
-        metavar='PCT',
-        help='Genre confidence threshold in percent (default: 15)'
+    p.add_argument("--genres", "-g", type=int, default=3)
+    p.add_argument("--moods", type=int, default=5)
+    p.add_argument("--max-labels", type=int, default=10)
+    p.add_argument("--genre-threshold", "-gt", type=float, default=15)
+    p.add_argument("--mood-threshold", "-mt", type=float, default=0.5)
+    p.add_argument("--multi-label-threshold", type=float, default=10)
+    p.add_argument(
+        "--genre-format",
+        "-gf",
+        choices=["split", "parent_child", "child_parent", "child_only", "raw"],
+        default="parent_child",
     )
-    
-    parser.add_argument(
-        '--genre-format', '-gf',
-        choices=['parent_child', 'child_parent', 'child_only', 'raw'],
-        default='parent_child',
-        help='Genre tag format style (default: parent_child)'
+    p.add_argument("--genre-map", help="JSON mapping path or none")
+    p.add_argument("--custom-model", help="Training output prefix or none")
+    p.add_argument("--custom-only", action="store_true")
+    p.add_argument("--custom-threshold", type=float, default=50)
+    p.add_argument(
+        "--write",
+        choices=["none", "missing", "custom"],
+        default=os.getenv("WRITE_MODE", "none"),
+        help="Database only, fill missing tags once, or fill ESSENTIA_PREDICTED_* tags once",
     )
-
-    parser.add_argument(
-        '--model', '-m',
-        choices=sorted(GENRE_BACKENDS.keys()),
-        default=DEFAULT_BACKEND,
-        help="Genre model backend: 'effnet' = Discogs-EffNet, fast, 400 genres (default); "
-             "'maest' = MAEST-30s transformer, 519 genres incl. Footwork/UK Funky/Kwaito/"
-             "Trap/Favela Funk..., higher accuracy but ~10x slower "
-             "(download first: bash download_models.sh --maest)"
+    p.add_argument(
+        "--fields", nargs="+", help="Limit writes by logical name, e.g. MOOD INITIALKEY BPM"
     )
-
-    parser.add_argument(
-        '--custom-model',
-        type=str,
-        default=None,
-        metavar='PREFIX',
-        help='Use a custom genre model trained with train_custom_genres.py '
-             '(path to the model files, with or without .json/.npz extension). '
-             f'Default: auto-detected at <model-dir>/{CUSTOM_MODEL_DEFAULT_PREFIX} if present; '
-             "pass 'none' to disable auto-detection"
+    p.add_argument(
+        "--confidence-tags",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Separate custom fields for predictions actually written",
     )
-
-    parser.add_argument(
-        '--custom-threshold',
-        type=float,
-        default=50.0,
-        metavar='PCT',
-        help='Min confidence (percent) to write a custom genre tag (default: 50)'
+    p.add_argument(
+        "--overwrite",
+        "-o",
+        action="store_true",
+        help="One-shot replacement of targeted fields. Requires --write missing or custom.",
     )
-
-    parser.add_argument(
-        '--custom-only',
-        action='store_true',
-        help='Write only custom genre tags; skip the built-in genre model entirely'
+    p.add_argument(
+        "--reapply",
+        action="store_true",
+        help="Revisit previously handled fields, preserving populated values",
     )
-
-    parser.add_argument(
-        '--genre-map',
-        type=str,
-        default=None,
-        metavar='FILE',
-        help='JSON file with genre aliases/hidden genres to remap model labels '
-             'to your own vocabulary (see genre_map.example.json). '
-             f'Default: auto-detected at <model-dir>/{GENRE_MAP_DEFAULT_FILE} if present; '
-             "pass 'none' to disable auto-detection"
+    p.add_argument(
+        "--dry-run",
+        "-d",
+        action="store_true",
+        help="Preview without persisting predictions, exports or tag edits",
     )
-
-    # Analysis mode settings
-    parser.add_argument(
-        '--no-genres',
-        action='store_true',
-        help='Disable genre analysis (moods only)'
+    p.add_argument("--force", action="store_true", help="Recompute requested predictions once")
+    p.add_argument(
+        "--verify-audio", action="store_true", help="Rehash even if file attributes match"
     )
-    
-    parser.add_argument(
-        '--no-moods',
-        action='store_true',
-        help='Disable mood analysis (genres only)'
+    p.add_argument(
+        "--cached-only",
+        action="store_true",
+        help="Fail on missing cached results instead of invoking ML",
     )
-    
-    parser.add_argument(
-        '--mood-threshold', '-mt',
-        type=float,
-        default=0.5,
-        metavar='PCT',
-        help='Mood confidence threshold in percent (default: 0.5)'
-    )
-    
-    # Other settings
-    parser.add_argument(
-        '--dry-run', '-d',
-        action='store_true',
-        help='Analyze files but do not write tags'
-    )
-    
-    parser.add_argument(
-        '--no-confidence-tags',
-        action='store_true',
-        help='Do not write confidence score tags'
-    )
-    
-    parser.add_argument(
-        '--overwrite', '-o',
-        action='store_true',
-        help='Overwrite existing genre tags'
-    )
-    
-    parser.add_argument(
-        '--quiet', '-q',
-        action='store_true',
-        help='Minimal output (disable verbose mode)'
-    )
-    
-    parser.add_argument(
-        '--log-dir',
-        type=str,
-        default=None,
-        metavar='DIR',
-        help='Directory for log files (default: current directory)'
-    )
-    
-    parser.add_argument(
-        '--model-dir',
-        type=str,
-        default=None,
-        metavar='DIR',
-        help='Directory containing Essentia models (default: ~/essentia_models)'
-    )
-    
-    parser.add_argument(
-        '--library',
-        type=str,
-        default=None,
-        metavar='DIR',
-        help='Default music library path (saved for future runs)'
-    )
-    
-    parser.add_argument(
-        '--workers', '-w',
-        type=int,
-        default=0,
-        metavar='N',
-        help='Number of parallel workers (default: auto = half of CPU cores, 1 = sequential)'
-    )
-    
-    parser.add_argument(
-        '--max-duration',
-        type=int,
-        default=300,
-        metavar='SECS',
-        help='Max seconds of audio to analyze per track (default: 300, 0 = no limit)'
-    )
-    
-    return parser.parse_args()
+    p.add_argument("--export", nargs="+", choices=["json", "txt", "npy"])
+    p.add_argument("--export-dir", type=Path)
+    p.add_argument("--embedding-out", type=Path, help="Exact .npy path for a single file")
+    p.add_argument("--similar", type=Path, help="Rank stored embeddings by cosine similarity")
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--watch", choices=["poll", "inotify"])
+    p.add_argument("--poll-interval", type=int, default=int(os.getenv("POLL_INTERVAL", "300")))
+    p.add_argument("--settle", type=int, default=int(os.getenv("SETTLE_SECONDS", "20")))
+    p.add_argument("--scan-jobs", type=int, default=int(os.getenv("SCAN_JOBS", "4")))
+    return p
 
 
-def config_from_args(args):
-    """Create Config object from command-line arguments"""
-    if args.no_genres and args.no_moods:
-        print("❌ Error: Cannot disable both genres and moods")
-        print("   Use --no-genres OR --no-moods, not both")
-        sys.exit(1)
-    
-    config = Config()
-    config.dry_run = args.dry_run
-    config.enable_genres = not args.no_genres
-    config.enable_moods = not args.no_moods
-    config.top_n_genres = args.genres
-    config.genre_threshold = args.genre_threshold / 100.0
-    config.mood_threshold = args.mood_threshold / 100.0
-    config.write_confidence_tags = not args.no_confidence_tags
-    config.overwrite_existing = args.overwrite
-    config.verbose = not args.quiet
-    config.genre_format = args.genre_format
-    config.genre_backend = args.model
-    config.max_audio_duration = args.max_duration if args.max_duration > 0 else float('inf')
-
-    # Fail fast with a clear message if the chosen genre model isn't downloaded
-    if config.enable_genres and not args.custom_only:
-        spec = GENRE_BACKENDS[config.genre_backend]
-        genre_model_file = model_path(spec['genre_model'])
-        if not os.path.isfile(genre_model_file):
-            hint = '--maest' if config.genre_backend == 'maest' else ''
-            print(f"❌ Error: Genre model for '--model {config.genre_backend}' not found:")
-            print(f"   {genre_model_file}")
-            print(f"   Download it with: bash download_models.sh {hint}".rstrip())
-            sys.exit(1)
-
-    if args.workers > 0:
-        config.workers = args.workers
-    else:
-        config.workers = max(1, (os.cpu_count() or 2) // 2)
-        if config.genre_backend == 'maest':
-            # MAEST needs ~2GB RAM per worker — keep the automatic default low
-            config.workers = min(2, config.workers)
-
-    # Custom genre model: explicit path, or auto-detect at the default location
-    if args.custom_model and args.custom_model.lower() == 'none':
-        config.custom_model_path = None
-    elif args.custom_model:
-        if not resolve_custom_model_path(args.custom_model):
-            print(f"❌ Error: Custom genre model not found: {args.custom_model}")
-            print("   Expected <prefix>.json and <prefix>.npz (train with train_custom_genres.py)")
-            sys.exit(1)
-        config.custom_model_path = os.path.expanduser(args.custom_model)
-    else:
-        default_custom = os.path.join(MODEL_DIR, CUSTOM_MODEL_DEFAULT_PREFIX)
-        if resolve_custom_model_path(default_custom):
-            config.custom_model_path = default_custom
-
-    config.custom_threshold = args.custom_threshold / 100.0
-    config.custom_only = args.custom_only
-    if config.custom_only and not config.custom_model_path:
-        print("❌ Error: --custom-only requires a custom genre model")
-        print("   Train one with train_custom_genres.py or pass --custom-model")
-        sys.exit(1)
-
-    # Genre alias/hide map: explicit file, or auto-detect at the default location
-    genre_map_file = None
-    if args.genre_map and args.genre_map.lower() == 'none':
-        genre_map_file = None
-    elif args.genre_map:
-        genre_map_file = os.path.expanduser(args.genre_map)
-        if not os.path.isfile(genre_map_file):
-            print(f"❌ Error: Genre map file not found: {genre_map_file}")
-            sys.exit(1)
-    else:
-        candidate = os.path.join(MODEL_DIR, GENRE_MAP_DEFAULT_FILE)
-        if os.path.isfile(candidate):
-            genre_map_file = candidate
-    if genre_map_file:
-        try:
-            config.genre_map = load_genre_map(genre_map_file)
-        except (json.JSONDecodeError, IOError, ValueError) as e:
-            print(f"❌ Error: Could not load genre map {genre_map_file}: {e}")
-            sys.exit(1)
-    
-    # Handle library path
-    if args.library:
-        lib_path = os.path.expanduser(args.library)
-        if os.path.isdir(lib_path):
-            saved = load_settings()
-            saved['default_library_path'] = lib_path
-            save_settings(saved)
-            config.default_library_path = lib_path
-    
-    # Set up log file
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    log_filename = f"essentia_tagger_{timestamp}.log"
-    if args.log_dir:
-        log_dir = Path(args.log_dir)
-        log_dir.mkdir(parents=True, exist_ok=True)
-        config.log_file = str(log_dir / log_filename)
-    else:
-        config.log_file = log_filename
-    
-    return config
+def choose(cfg):
+    models = catalog.expand(cfg.models or catalog.BASE)
+    if cfg.model:
+        models = [m for m in models if m not in ("maest", "genre_discogs400")]
+        models.append("maest" if cfg.model == "maest" else "genre_discogs400")
+    custom = cfg.custom_model
+    prefix = cfg.model_dir / "custom_genres"
+    if custom and custom != "none":
+        prefix = Path(custom.removesuffix(".json").removesuffix(".npz")).expanduser().resolve()
+        models.append("custom")
+    elif custom != "none" and not cfg.models and Path(str(prefix) + ".npz").exists():
+        models.append("custom")
+    if cfg.custom_only:
+        if cfg.no_genres or custom == "none":
+            raise ValueError("Conflicting custom genre options")
+        models = [
+            m for m in models if m not in ("genre_discogs400", "maest", "mtg_jamendo_genre")
+        ] + ["custom"]
+    if cfg.no_genres:
+        models = [
+            m
+            for m in models
+            if m not in ("genre_discogs400", "maest", "mtg_jamendo_genre", "custom")
+        ]
+    if cfg.no_moods:
+        models = [m for m in models if m not in catalog.GROUPS["moods"]]
+    if cfg.key is not None:
+        models = [m for m in models if m != "key"] + (["key"] if cfg.key else [])
+    if cfg.bpm:
+        models = [m for m in models if m not in ("tempocnn", "percival")]
+        if cfg.bpm != "none":
+            models += ["tempocnn", "percival"] if cfg.bpm == "both" else [cfg.bpm]
+    if cfg.embedding_out or "npy" in (cfg.export or []):
+        models.append("embedding")
+    if not models:
+        raise ValueError("Select at least one analysis")
+    if "custom" in models and custom == "none":
+        raise ValueError("Custom classifier explicitly disabled")
+    cfg.custom_model = prefix if "custom" in models else None
+    cfg.selected = catalog.expand(models)
+    cfg.primary = "genre_discogs400" if "genre_discogs400" in models else "maest"
+    if cfg.bpm_primary not in models:
+        cfg.bpm_primary = "tempocnn" if "tempocnn" in models else "percival"
+    if not cfg.workers:
+        cfg.workers = min(2 if "maest" in models else 4, max(1, (os.cpu_count() or 2) // 2))
+    default_map = cfg.model_dir / "genre_map.json"
+    path = (
+        None
+        if cfg.genre_map == "none"
+        else (
+            Path(cfg.genre_map).expanduser()
+            if cfg.genre_map
+            else default_map
+            if default_map.exists()
+            else None
+        )
+    )
+    cfg.mapping = genre_map(path)
 
 
-def process_single_file(filepath, analyzer, tag_writer, config, logger):
-    """Process a single audio file (for file watcher integration)"""
-    filepath = Path(filepath)
-    
-    if not filepath.exists():
-        logger.log(f"❌ File not found: {filepath}")
-        return False
-    
-    if filepath.suffix.lower() not in AUDIO_EXTENSIONS:
-        logger.log(f"⏭️ Skipping non-audio file: {filepath}")
-        return False
-    
-    logger.log(f"🎵 Processing: {filepath.name}")
-    
-    results = analyzer.analyze_file(filepath)
-    
-    if results:
-        # Print results
-        if config.enable_genres:
-            if results.get('genres'):
-                genre_list = [f"{g['label']} ({g['confidence']:.1%})" for g in results['genres']]
-                logger.log(f"   🎸 Genres: {', '.join(genre_list)}")
-            if results.get('formatted_genres'):
-                logger.log(f"   🎸 Formatted: {', '.join(results['formatted_genres'])}")
-        
-        if config.enable_moods and results.get('moods'):
-            mood_list = [f"{m['label']} ({m['confidence']:.1%})" for m in results['moods'][:3]]
-            logger.log(f"   😊 Moods: {', '.join(mood_list)}")
-        
-        # Log to file
-        logger.log_analysis(filepath, results, filepath.name)
-        
-        # Write tags
-        tag_writer.write_tags(filepath, results)
-        
-        if not config.dry_run:
-            logger.log("   ✅ Tags written")
-        
-        return True
-    else:
-        logger.log(f"   ❌ Analysis failed")
-        return False
+def paths(cfg):
+    paths = list(cfg.paths)
+    bookmark = cfg.data_dir / "library.txt"
+    if cfg.library:
+        lib = cfg.library.expanduser().resolve()
+        if not lib.is_dir():
+            raise ValueError("Missing library directory")
+        if cfg.data_dir.is_relative_to(lib):
+            raise ValueError("Keep the data directory outside your library")
+        cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        bookmark.write_text(str(lib))
+        if not paths:
+            paths.append(lib)
+    if cfg.file_list:
+        raw = cfg.file_list.expanduser().read_bytes()
+        paths.extend(
+            Path(os.fsdecode(item))
+            for item in (raw.split(b"\0") if b"\0" in raw else raw.splitlines())
+            if item
+        )
+    if not paths and not cfg.auto and not cfg.file_list and sys.stdin.isatty():
+        from tagger.browser import browse_directory
+
+        start = bookmark.read_text() if bookmark.exists() else str(Path.cwd())
+        choice = input(f"Library path [{start}] or b to browse: ").strip()
+        paths = (
+            [Path(s) for s in (browse_directory(start) or [])]
+            if choice == "b"
+            else [Path(choice or start)]
+        )
+        if not paths:
+            raise ValueError("No selection")
+        print("Groups:", ", ".join(catalog.GROUPS))
+        cfg.models = input("Models or groups [default]: ").split() or None
+        cfg.write = input("Write mode (none, missing, custom) [none]: ").strip() or "none"
+        cfg.dry_run = input("Preview only? [Y/n] ").lower() != "n"
+    if not paths:
+        raise ValueError("Specify a path or a nonempty --file-list")
+    roots = [p.expanduser().absolute() for p in paths]
+    if (cfg.single_file or cfg.embedding_out) and (len(roots) != 1 or not roots[0].is_file()):
+        raise ValueError("Expected a single existing file")
+    for root in roots:
+        if root.is_symlink():
+            raise ValueError(f"Use the original path instead of a symlink: {root}")
+        if cfg.watch and not root.is_dir():
+            raise ValueError("Watch mode requires directories")
+        source = root.resolve() if root.is_dir() else root.resolve().parent
+        for output in [
+            cfg.data_dir,
+            cfg.log_dir,
+            cfg.export_dir if cfg.export else None,
+            cfg.embedding_out,
+        ]:
+            if output and output.resolve().is_relative_to(source):
+                raise ValueError(
+                    f"Keep data, logs and exports outside the music directory: {output}"
+                )
+    return [p.resolve() for p in roots]
 
 
 def main():
-    """Main entry point"""
-    args = parse_arguments()
-    logger = None
-
-    # Update model directory if specified (applies to both modes)
-    global MODEL_DIR
-    if args.model_dir:
-        MODEL_DIR = os.path.expanduser(args.model_dir)
-
-    # Check if we should run in automated mode
-    if args.auto or args.single_file:
-        # Automated/CLI mode
-        if not args.path:
-            print("❌ Error: Path is required in automated mode")
-            print("   Use: python tag_music.py /path/to/music --auto")
-            sys.exit(1)
-
-        music_path = os.path.expanduser(args.path)
-
-        config = config_from_args(args)
-        
+    cfg = parser().parse_args()
+    cfg.model_dir = cfg.model_dir.expanduser().resolve()
+    cfg.data_dir = cfg.data_dir.expanduser().resolve()
+    cfg.log_dir = (cfg.log_dir or cfg.data_dir / "logs").expanduser().resolve()
+    cfg.export_dir = (cfg.export_dir or cfg.data_dir / "exports").expanduser().resolve()
+    if cfg.list_models:
+        for name in catalog.REGISTRY:
+            installed = all(
+                catalog.path_for(cfg.model_dir, name, s).is_file() for s in ("pb", "json")
+            )
+            print(f"{name:28} {'present' if installed else 'missing'}")
+        print("Built-in: key, percival. User trained: custom")
+        for name, items in catalog.GROUPS.items():
+            print(f"{name}: {', '.join(items)}")
+        return 0
+    if cfg.download is not None:
+        selected = catalog.expand(cfg.download or catalog.BASE)
+        if "custom" in selected:
+            raise ValueError("Use train_custom_genres.py to make a custom model")
+        catalog.ensure(cfg.model_dir, selected, download=True)
+        print(f"Verified models in {cfg.model_dir}")
+        return 0
+    if cfg.limit < 1:
+        raise ValueError("Choose a positive similarity limit")
+    if cfg.similar:
+        store = Store(cfg.data_dir / "analysis.sqlite3")
         try:
-            logger = Logger(config.log_file)
-            logger.log_config(config, music_path)
-            
-            # Summary output
-            mode_str = "DRY RUN" if config.dry_run else "LIVE"
-            logger.log(f"🎸 Essentia Tagger [{mode_str}]")
-            logger.log(f"   Path: {music_path}")
-            if config.enable_genres:
-                logger.log(f"   Genres: {config.top_n_genres} (threshold: {config.genre_threshold:.1%}, "
-                           f"model: {config.genre_backend})")
-                if config.custom_model_path:
-                    mode = "custom only" if config.custom_only else "additive"
-                    logger.log(f"   Custom genres: {config.custom_model_path} "
-                               f"({mode}, threshold: {config.custom_threshold:.0%})")
-            if config.enable_moods:
-                logger.log(f"   Moods: enabled (threshold: {config.mood_threshold:.2%})")
-            if config.workers > 1 and not args.single_file:
-                logger.log(f"   Workers: {config.workers} (parallel)")
-            logger.log("")
-            
-            # Only load models in main process for sequential mode / single-file
-            if config.workers <= 1 or args.single_file:
-                analyzer = EssentiaAnalyzer(config, logger)
-            else:
-                analyzer = None  # Models loaded per-worker in parallel mode
-            tag_writer = TagWriter(config, logger)
-            
-            if args.single_file:
-                # Single file mode
-                success = process_single_file(music_path, analyzer, tag_writer, config, logger)
-                sys.exit(0 if success else 1)
-            else:
-                # Directory mode
-                if not os.path.isdir(music_path):
-                    logger.log(f"❌ Error: Not a directory: {music_path}")
-                    sys.exit(1)
-                
-                scan_library(music_path, analyzer, tag_writer, config, logger)
-            
-            logger.log("\n✅ Processing complete!")
-            logger.log(f"📝 Log: {config.log_file}")
-            
-        except KeyboardInterrupt:
-            print("\n⚠️ Interrupted")
-            sys.exit(1)
-        except Exception as e:
-            print(f"❌ Error: {e}")
-            sys.exit(1)
+            rev = engine.revisions(["embedding"], cfg.max_duration, None)["embedding"]
+            for score, path in store.similar(cfg.similar.expanduser().resolve(), rev, cfg.limit):
+                print(f"{score:.6f}\t{path}")
         finally:
-            if logger:
-                logger.close()
-    
-    else:
-        # Interactive mode (original behavior)
-        try:
-            # Load saved settings for library path
-            saved = load_settings()
-            
-            # Create a temporary config to hold library path for get_music_path
-            temp_config = Config()
-            temp_config.default_library_path = saved.get('default_library_path')
-            
-            # Get path from user
-            music_paths = get_music_path(temp_config)  # list[str]
-            
-            # Configure settings interactively
-            config = configure_settings()
-            
-            # Show summary and confirm
-            display_config_summary(config, music_paths)
-            
-            # Initialize logger
-            logger = Logger(config.log_file)
-            logger.log_config(config, music_paths)
-            
-            # Only load models in main process for sequential mode
-            if config.workers <= 1:
-                analyzer = EssentiaAnalyzer(config, logger)
-            else:
-                analyzer = None  # Models loaded per-worker in parallel mode
-            tag_writer = TagWriter(config, logger)
-            
-            # Process each selected path
-            for music_path in music_paths:
-                if len(music_paths) > 1:
-                    logger.log(f"\n{'=' * 70}")
-                    logger.log(f"📂 Processing: {music_path}")
-                    logger.log(f"{'=' * 70}")
-                scan_library(music_path, analyzer, tag_writer, config, logger)
-            
-            logger.log("\n" + "=" * 70)
-            logger.log("✅ PROCESSING COMPLETE!")
-            logger.log("=" * 70)
-            logger.log(f"\n📝 Full log saved to: {config.log_file}")
-            
-        except KeyboardInterrupt:
-            print("\n\n⚠️  Interrupted by user. Exiting...")
-            sys.exit(1)
-        finally:
-            if logger:
-                logger.close()
+            store.close()
+        return 0
+    if cfg.embedding_out:
+        cfg.embedding_out = cfg.embedding_out.expanduser().resolve()
+        if cfg.embedding_out.suffix != ".npy":
+            raise ValueError("--embedding-out requires a .npy destination")
+    roots = paths(cfg)
+    choose(cfg)
+    if cfg.write not in ("none", "missing", "custom"):
+        raise ValueError("Invalid write mode")
+    if cfg.write == "none" and (cfg.overwrite or cfg.reapply):
+        raise ValueError("Specify a --write mode before changing fields")
+    if cfg.watch and (cfg.force or cfg.reapply or cfg.overwrite or cfg.dry_run or cfg.verify_audio):
+        raise ValueError(
+            "Use force, reapply, overwrite, dry-run and verification only in one-shot scans"
+        )
+    if cfg.force and cfg.cached_only:
+        raise ValueError("--force conflicts with --cached-only")
+    if cfg.fields:
+        cfg.fields = [s.upper() for s in cfg.fields]
+    if (
+        min(cfg.workers, cfg.scan_jobs, cfg.genres, cfg.moods, cfg.max_labels, cfg.poll_interval)
+        < 1
+        or min(cfg.settle, cfg.max_duration) < 0
+    ):
+        raise ValueError("Limits must be positive. Duration and settle can also be zero.")
+    if any(
+        not 0 <= t <= 100
+        for t in [
+            cfg.mood_threshold,
+            cfg.genre_threshold,
+            cfg.custom_threshold,
+            cfg.multi_label_threshold,
+        ]
+    ):
+        raise ValueError("Thresholds must be percentages from 0 to 100")
+    if not cfg.cached_only:
+        catalog.ensure(cfg.model_dir, cfg.selected)
+    cfg.log_dir.mkdir(parents=True, exist_ok=True)
+    console = logging.StreamHandler()
+    console.setLevel(logging.WARNING if cfg.quiet else logging.INFO)
+    logfile = RotatingFileHandler(
+        cfg.log_dir / "tagger.log", maxBytes=10_000_000, backupCount=4, encoding="utf-8"
+    )
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[console, logfile],
+    )
+    logger.info(
+        "Models %s | workers %s | write %s | state %s",
+        ", ".join(cfg.selected),
+        cfg.workers,
+        cfg.write,
+        cfg.data_dir,
+    )
+    return scan.run(cfg, roots)
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as exc:  # noqa: BLE001 - surface CLI errors with nonzero status
+        logger.error("%s: %s", type(exc).__name__, exc)
+        sys.exit(1)

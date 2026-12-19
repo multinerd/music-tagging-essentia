@@ -33,3 +33,16 @@ Thumbs.db
 # Test files
 test/
 tmp/
+
+# Local runtime data
+!tagger/models.json
+.env
+models/
+data/
+*.sqlite3*
+*.npy
+*.npz
+.ruff_cache/
+
+# Local library mount
+music/

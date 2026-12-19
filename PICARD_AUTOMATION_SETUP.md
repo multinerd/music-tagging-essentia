@@ -1,535 +1,68 @@
-# Essentia Music Tagger - Picard Automation Setup Guide
+# Running alongside Lidarr, MusicBrainz Picard and Navidrome
 
-This guide explains how to automatically tag your music files with Essentia genre/mood analysis whenever MusicBrainz Picard saves files to your music library.
+## Who owns each tag?
 
-## Overview
+Use `WRITE_MODE=none` with `MUSIC_ACCESS=ro` for a Lidarr-managed library that only needs analysis, recommendations or exports. In this mode there is no file update for Lidarr to react to. SQLite tracks model completion even if all standard tags were already present when the application first saw the song.
 
-The setup works as follows:
-1. **Picard** (in Docker) saves/moves files to your music directory
-2. **inotifywait** (file system watcher) detects the new files
-3. **tag_music.py** analyzes and adds genre/mood tags to the files
+| Write mode | Behavior |
+| --- | --- |
+| `none` | Save analysis externally. Keep the media read-only. |
+| `missing` | Fill each absent native or model-specific field once. Keep populated fields intact. |
+| `custom` | Use the same fill-once rule in a separate namespace, for example `ESSENTIA_PREDICTED_GENRE`. These custom fields may require client-specific mapping. |
 
-```
-┌─────────────────┐     ┌──────────────────┐     ┌─────────────────┐
-│  MusicBrainz    │     │   File Watcher   │     │    Essentia     │
-│    Picard       │────▶│  (inotifywait)   │────▶│    Tagger       │
-│   (Docker)      │     │   (systemd)      │     │  (tag_music.py) │
-└─────────────────┘     └──────────────────┘     └─────────────────┘
-        │                        │                        │
-        │                        │                        │
-        ▼                        ▼                        ▼
-    Saves files          Detects new files        Adds genre/mood
-    to /storage/         in watch directory       tags to files
-```
-
-## Prerequisites
-
-- OpenMediaVault 7 (OMV7) server
-- MusicBrainz Picard running in Docker (already set up per your docker-compose)
-- SSH access to your OMV7 server
-- Root access on the server
-
-## Step-by-Step Setup
-
-### Step 1: Install System Dependencies
-
-SSH into your OMV7 server and install required packages:
+For a native mood trial, use copies in a disposable folder. Check the proposed values with the library still mounted read-only.
 
 ```bash
-# Update package lists
-apt update
-
-# Install inotify-tools (for file watching)
-apt install -y inotify-tools
-
-# Install Python 3 and venv (should already be installed)
-apt install -y python3 python3-pip python3-venv
-
-# Install build dependencies for essentia
-apt install -y build-essential libfftw3-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libsamplerate0-dev libtag1-dev libchromaprint-dev libyaml-dev
+docker compose run --rm essentia-tagger scan --write missing --fields MOOD --dry-run
 ```
 
-### Step 2: Create the Tagger Directory
+To actually write the trial, point `MUSIC_DIR` at those copies and set `MUSIC_ACCESS=rw`. For a one-shot edit keep the background watcher stopped and run
 
 ```bash
-# Create the installation directory
-mkdir -p /opt/essentia-tagger
-
-# Create directories for models and logs
-mkdir -p /opt/essentia-tagger/models
-mkdir -p /var/log/essentia-tagger
+docker compose run --rm essentia-tagger scan --write missing --fields MOOD
 ```
 
-### Step 3: Copy the Scripts
+For ongoing selective edits, set `WRITE_MODE=missing` and `WRITE_FIELDS=MOOD` in `.env`. Add `INITIALKEY BPM` to the allowlist only if you want those fields and have selected their analyses, for example `MODELS=default key percival`. Leave genre out if Lidarr owns it. Use one writing service per library. Rescan a small album in Navidrome and inspect the genre and mood filters before expanding any trial.
 
-You need to copy three files to your OMV7 server:
-- `tag_music.py` - The main tagger script
-- `essentia_watcher.sh` - The file watcher script
-- `essentia-tagger.service` - The systemd service file
+## What happens after another app edits a file?
 
-**Option A: Clone the repo and copy locally (Recommended):**
+1. A file change triggers a check of the encoded audio packets in its first audio stream. If only tags changed and packets match, saved results are reused.
+2. The database independently tracks which fields were already written or preserved for each path and audio ID. Removing a previously handled mood does not cause the watcher to reinsert it. Selecting a new model can still produce new fields.
+3. A rename, path-mapping change or new audio ID starts a new field history. Existing values remain protected in both fill modes. Keep the database and your paths stable. Deleting the database loses the history.
+
+For a deliberate one-shot change, `--reapply` rechecks previously handled fields and fills only absent ones. `--overwrite` replaces selected fields for which a prediction is available. Use an explicit `--write` mode and narrow `--fields` before overwriting. A lower score than the threshold never triggers a field deletion. `--force` reruns inference independently of the write policy. None of these three options are available in watch mode.
+
+## Fields and confidence
+
+| Format | Genre | Mood | Key | BPM |
+| --- | --- | --- | --- | --- |
+| MP3 and ID3-backed files | `TCON` | `TMOO` | `TKEY` | `TBPM` |
+| FLAC, Ogg Vorbis, Opus | `GENRE` | `MOOD` | `INITIALKEY` | `BPM` |
+| M4A, MP4, M4V | `©gen` | iTunes freeform `MOOD` | iTunes freeform `initialkey` | `tmpo` |
+| MKV | Global `GENRE` | Global `MOOD` | Global `INITIALKEY` | Global `BPM` |
+| WMA | `WM/Genre` | `WM/Mood` | `WM/InitialKey` | `WM/BeatsPerMinute` |
+| APEv2 | `GENRE` | `MOOD` | `INITIALKEY` | `BPM` |
+
+MP3 writes can upgrade ID3v2.3 to v2.4. An existing ID3v1 trailer is preserved, and an older user-defined mood frame counts as a populated mood. Each frame can carry multiple text values. FLAC uses repeated fields. Native lists avoid delimiter guessing, including when a genre contains punctuation. See [Navidrome's tagging guidance](https://www.navidrome.org/docs/usage/library/tagging/). Client display of mood and custom fields varies. This application has no dependency on a running Navidrome instance.
+
+Confidence stays in SQLite by default. `--confidence-tags` adds a separate JSON field, for example `ESSENTIA_MOOD_CONFIDENCE`, containing the value, source, original label and score for each selected prediction. The custom write mode uses `ESSENTIA_PREDICTED_MOOD_CONFIDENCE`. A retained field receives no new scores. Orphaned confidence blocks an automatic fill. An explicit overwrite refreshes the paired scores or removes that confidence field if disabled. If another program later changes the label, compare the scored value against the current label before using it. This application never uses comments for predictions and does not clean up comments left by older releases.
+
+## Write safety and storage
+
+The writer edits a temporary copy in the same directory, reads back changed fields, checks comments and the first audio stream's packet hash, and checks that the original has not changed before replacing it. The directory must be writable with enough free space for a full extra copy, including video. The process must be able to preserve owner and group. No persistent JSON, TXT or NPY files are placed beside tracks. Interrupted processes may leave a hidden `.essentia-*.tmp` file. Review it only after stopping the writer.
+
+Symbolic links are skipped during discovery. Hardlinked tracks can be analyzed. Any edit requiring their replacement fails explicitly to avoid breaking links to downloads. Copy-and-replace may affect filesystem-specific ACLs and extended attributes. Keep backups and avoid concurrent writers. Unsupported tag containers such as bare AAC may be analyzable even when writing fails. MKV edits use `mkvextract` and `mkvpropedit` for global tags. Scoped tags stay in the original container copy. WAV keeps the existing ID3 approach.
+
+## Polling and local events
 
 ```bash
-# Clone the repository to your server
-cd /srv/dev-disk-by-uuid-dc4918d5-6597-465b-9567-ce442fbd8e2a/Github
-git clone https://github.com/WB2024/Essentia-to-Metadata.git
-
-# Copy scripts to the installation directory
-cp /srv/dev-disk-by-uuid-dc4918d5-6597-465b-9567-ce442fbd8e2a/Github/Essentia-to-Metadata/tag_music.py /opt/essentia-tagger/
-cp /srv/dev-disk-by-uuid-dc4918d5-6597-465b-9567-ce442fbd8e2a/Github/Essentia-to-Metadata/essentia_watcher.sh /opt/essentia-tagger/
-cp /srv/dev-disk-by-uuid-dc4918d5-6597-465b-9567-ce442fbd8e2a/Github/Essentia-to-Metadata/essentia-tagger.service /etc/systemd/system/
+python tag_music.py /music --auto --watch poll --poll-interval 300 --settle 20 --scan-jobs 4 --workers 1
 ```
 
-**Option B: Using wget from GitHub:**
-
-```bash
-cd /opt/essentia-tagger
-wget https://raw.githubusercontent.com/WB2024/Essentia-to-Metadata/main/tag_music.py
-wget https://raw.githubusercontent.com/WB2024/Essentia-to-Metadata/main/essentia_watcher.sh
-wget https://raw.githubusercontent.com/WB2024/Essentia-to-Metadata/main/essentia-tagger.service -O /etc/systemd/system/essentia-tagger.service
-```
-
-Make the watcher script executable and fix line endings (important if cloned on Windows):
-
-```bash
-chmod +x /opt/essentia-tagger/essentia_watcher.sh
-
-# Fix Windows line endings (CRLF -> LF) - required if files were edited on Windows
-sed -i 's/\r$//' /opt/essentia-tagger/essentia_watcher.sh
-```
-
-### Step 4: Create Python Virtual Environment
-
-```bash
-cd /opt/essentia-tagger
-
-# Create virtual environment
-python3 -m venv venv
-
-# Activate it
-source venv/bin/activate
-
-# Upgrade pip
-pip install --upgrade pip
-
-# Install required packages
-pip install numpy
-pip install essentia-tensorflow
-pip install mutagen
-
-# Verify installation
-python -c "from essentia.standard import MonoLoader; print('Essentia OK')"
-
-# Deactivate when done
-deactivate
-```
-
-> **Note:** If `essentia-tensorflow` fails to install, try:
-> ```bash
-> pip install essentia
-> pip install tensorflow
-> ```
-
-### Step 5: Download Essentia Models
-
-```bash
-cd /opt/essentia-tagger/models
-
-# Download the embedding model
-wget https://essentia.upf.edu/models/music-style-classification/discogs-effnet/discogs-effnet-bs64-1.pb
-
-# Download genre model and metadata (note: uses classification-heads path)
-wget https://essentia.upf.edu/models/classification-heads/genre_discogs400/genre_discogs400-discogs-effnet-1.pb
-wget https://essentia.upf.edu/models/classification-heads/genre_discogs400/genre_discogs400-discogs-effnet-1.json
-
-# Download mood model and metadata (note: uses classification-heads path)
-wget https://essentia.upf.edu/models/classification-heads/mtg_jamendo_moodtheme/mtg_jamendo_moodtheme-discogs-effnet-1.pb
-wget https://essentia.upf.edu/models/classification-heads/mtg_jamendo_moodtheme/mtg_jamendo_moodtheme-discogs-effnet-1.json
-
-# Verify all files exist
-ls -la
-```
-
-You should see these 5 files:
-- `discogs-effnet-bs64-1.pb`
-- `genre_discogs400-discogs-effnet-1.pb`
-- `genre_discogs400-discogs-effnet-1.json`
-- `mtg_jamendo_moodtheme-discogs-effnet-1.pb`
-- `mtg_jamendo_moodtheme-discogs-effnet-1.json`
-
-### Step 6: Configure the Service
-
-Edit the systemd service file to match your paths:
-
-```bash
-nano /etc/systemd/system/essentia-tagger.service
-```
-
-**Key settings to verify/change:**
-
-```ini
-# Your watch directory (where Picard saves files)
-Environment="WATCH_DIR=/srv/dev-disk-by-uuid-dc4918d5-6597-465b-9567-ce442fbd8e2a/Media/Audio/Music/Sources/Clean"
-
-# Paths to scripts and models
-Environment="TAGGER_SCRIPT=/opt/essentia-tagger/tag_music.py"
-Environment="VENV_PATH=/opt/essentia-tagger/venv"
-Environment="MODEL_DIR=/opt/essentia-tagger/models"
-Environment="LOG_DIR=/var/log/essentia-tagger"
-
-# Tagging settings
-Environment="GENRES=3"              # Number of genres to tag
-Environment="GENRE_THRESHOLD=15"    # Genre confidence % threshold
-Environment="MOOD_THRESHOLD=0.5"    # Mood confidence % threshold
-Environment="GENRE_FORMAT=parent_child"  # Format style
-
-# Processing options
-Environment="DRY_RUN=false"         # Set to 'true' to test without writing
-Environment="OVERWRITE=true"        # Overwrite existing genre tags
-Environment="DEBOUNCE_SECONDS=5"    # Wait time before processing
-Environment="COOLDOWN_SECONDS=120"  # Skip files processed within this time
-```
-
-### Step 7: Test the Setup
-
-Before enabling the service, test everything manually:
-
-```bash
-# Test 1: Check dependencies (use -c flag)
-/opt/essentia-tagger/essentia_watcher.sh -c
-
-# Expected output:
-# [2026-02-17 17:52:26] Checking dependencies...
-# [2026-02-17 17:52:26] All dependencies OK
-
-# Test 2: Process a single test file manually
-source /opt/essentia-tagger/venv/bin/activate
-python /opt/essentia-tagger/tag_music.py "/path/to/test/song.flac" \
-    --auto \
-    --single-file \
-    --model-dir /opt/essentia-tagger/models \
-    --dry-run
-deactivate
-
-# Expected output:
-# 🎸 Genres: Rock---Punk (74.9%), Rock---Oi (34.4%), Rock---Power Pop (26.4%)
-# 🎸 Formatted: Rock - Punk, Rock - Oi, Rock - Power Pop
-# 😊 Moods: energetic (16.3%), melodic (16.0%), love (9.1%)
-# [DRY RUN] Would write: Genres: Rock - Punk, Rock - Oi, Rock - Power Pop | Moods: Energetic, Melodic, Love
-
-# Test 3: Run the watcher in test mode (processes up to 5 existing files)
-/opt/essentia-tagger/essentia_watcher.sh -t
-```
-
-> **Note:** The TensorFlow CUDA warnings are normal if you don't have a GPU - the tagger will use CPU.
-
-### Step 8: Enable and Start the Service
-
-```bash
-# Reload systemd to pick up the new service
-systemctl daemon-reload
-
-# Enable the service to start on boot
-systemctl enable essentia-tagger.service
-
-# Start the service
-systemctl start essentia-tagger.service
-
-# Check status
-systemctl status essentia-tagger.service
-```
-
-### Step 9: Verify It's Working
-
-```bash
-# Watch the logs in real-time
-journalctl -u essentia-tagger.service -f
-
-# In another terminal, or use Picard to save a file
-# You should see the watcher detect and process it
-```
-
-## Configuration Reference
-
-### Genre Format Styles
-
-| Style | Example Output |
-|-------|----------------|
-| `parent_child` | "Rock - Alternative Rock" |
-| `child_parent` | "Alternative Rock - Rock" |
-| `child_only` | "Alternative Rock" |
-| `raw` | "Rock---Alternative Rock" |
-
-### Threshold Guidelines
-
-**Genre Threshold (%):**
-- `5-10%` - Very inclusive (more genres, lower confidence)
-- `15%` - Balanced (recommended)
-- `25-35%` - Strict (fewer, higher confidence genres)
-
-**Mood Threshold (%):**
-- `0.1-0.5%` - Inclusive (moods have naturally low confidence)
-- `1%` - Balanced
-- `3%+` - Strict (may get few/no moods)
-
-### Command Line Arguments for tag_music.py
-
-```
-python tag_music.py [PATH] [OPTIONS]
-
-Positional:
-  PATH                    Path to music file or directory
-
-Mode Options:
-  --auto, -a              Run in automated (non-interactive) mode
-  --single-file, -f       Process a single file (for file watcher)
-
-Genre Options:
-  --genres, -g N          Number of genres (default: 3)
-  --genre-threshold, -gt  Confidence threshold % (default: 15)
-  --genre-format, -gf     Format style (default: parent_child)
-
-Mood Options:
-  --no-moods              Disable mood analysis
-  --mood-threshold, -mt   Confidence threshold % (default: 0.5)
-
-Other Options:
-  --dry-run, -d           Don't write tags
-  --overwrite, -o         Overwrite existing tags
-  --quiet, -q             Minimal output
-  --log-dir DIR           Log file directory
-  --model-dir DIR         Essentia models directory
-```
-
-## Troubleshooting
-
-### Tagger Keeps Re-Processing Files in a Loop
-
-If you see the tagger processing the same files repeatedly, this is because writing tags back to the file triggers another `close_write` event. The watcher script has a built-in cooldown mechanism to prevent this.
-
-**Solution:** The script tracks recently processed files and skips them for 120 seconds (configurable). If you're seeing a loop, make sure you're using the latest version of `essentia_watcher.sh`.
-
-```bash
-# Copy the updated watcher script
-cp /path/to/essentia-tagger/essentia_watcher.sh /opt/essentia-tagger/
-sed -i 's/\r$//' /opt/essentia-tagger/essentia_watcher.sh
-systemctl restart essentia-tagger
-
-# If you want to force reprocessing files, clear the cache:
-/opt/essentia-tagger/essentia_watcher.sh --reset-cache
-
-# Adjust cooldown period (default 120 seconds)
-# In /etc/systemd/system/essentia-tagger.service:
-Environment="COOLDOWN_SECONDS=180"
-```
-
-### Script Shows "Unknown option" Errors
-
-If you see errors like `ERROR: Unknown option: --check` when running the watcher script, this is caused by Windows line endings (CRLF) in the shell script. Fix with:
-
-```bash
-sed -i 's/\r$//' /opt/essentia-tagger/essentia_watcher.sh
-```
-
-### Service Won't Start
-
-```bash
-# Check detailed status
-systemctl status essentia-tagger.service -l
-
-# Check full logs
-journalctl -u essentia-tagger.service --no-pager
-
-# Common fixes:
-# 1. Check paths exist
-ls -la /opt/essentia-tagger/
-ls -la /opt/essentia-tagger/venv/
-ls -la /opt/essentia-tagger/models/
-
-# 2. Check permissions
-chown -R root:root /opt/essentia-tagger
-chmod +x /opt/essentia-tagger/essentia_watcher.sh
-
-# 3. Fix line endings (if edited on Windows)
-sed -i 's/\r$//' /opt/essentia-tagger/essentia_watcher.sh
-
-# 4. Test manually
-/opt/essentia-tagger/essentia_watcher.sh -c
-```
-
-### Files Not Being Detected
-
-```bash
-# Check inotifywait is watching
-ps aux | grep inotify
-
-# Check watch directory path is correct
-ls -la "/srv/dev-disk-by-uuid-dc4918d5-6597-465b-9567-ce442fbd8e2a/Media/Audio/Music/Sources/Clean"
-
-# Increase inotify limits if needed
-echo "fs.inotify.max_user_watches=524288" >> /etc/sysctl.conf
-sysctl -p
-```
-
-### Essentia Errors
-
-```bash
-# Test essentia installation
-source /opt/essentia-tagger/venv/bin/activate
-python -c "from essentia.standard import MonoLoader; print('OK')"
-
-# Test model loading
-python -c "
-from essentia.standard import TensorflowPredictEffnetDiscogs
-model = TensorflowPredictEffnetDiscogs(
-    graphFilename='/opt/essentia-tagger/models/discogs-effnet-bs64-1.pb',
-    output='PartitionedCall:1'
-)
-print('Model loaded OK')
-"
-```
-
-### High CPU Usage
-
-The tagger uses TensorFlow which can be CPU-intensive. To reduce impact:
-
-1. Increase debounce time:
-   ```ini
-   Environment="DEBOUNCE_SECONDS=10"
-   ```
-
-2. Process fewer genres:
-   ```ini
-   Environment="GENRES=2"
-   ```
-
-3. Apply CPU limits via systemd:
-   ```ini
-   [Service]
-   CPUQuota=50%
-   ```
-
-## Managing the Service
-
-```bash
-# Start the service
-systemctl start essentia-tagger
-
-# Stop the service
-systemctl stop essentia-tagger
-
-# Restart after config changes
-systemctl restart essentia-tagger
-
-# Check status
-systemctl status essentia-tagger
-
-# View logs
-journalctl -u essentia-tagger -f
-
-# Disable auto-start
-systemctl disable essentia-tagger
-```
-
-## Changing Settings On-the-Fly
-
-To adjust tagging settings, edit the service file and restart:
-
-```bash
-nano /etc/systemd/system/essentia-tagger.service
-```
-
-**Editable settings:**
-```ini
-Environment="GENRES=3"              # Number of genres (1-10)
-Environment="GENRE_THRESHOLD=15"    # Genre confidence % (5-35 recommended)
-Environment="MOOD_THRESHOLD=0.5"    # Mood confidence % (0.1-5 recommended)
-Environment="GENRE_FORMAT=parent_child"  # parent_child, child_parent, child_only, raw
-Environment="DRY_RUN=false"         # true = test mode, no tags written
-Environment="OVERWRITE=true"        # true = replace existing genre tags
-Environment="DEBOUNCE_SECONDS=5"    # Seconds to wait before processing
-```
-
-**After editing, reload and restart:**
-```bash
-systemctl daemon-reload
-systemctl restart essentia-tagger
-```
-
-**Quick one-liner to change settings:**
-```bash
-# Example: Change to 4 genres with 20% threshold
-sed -i 's/GENRES=3/GENRES=4/' /etc/systemd/system/essentia-tagger.service
-sed -i 's/GENRE_THRESHOLD=15/GENRE_THRESHOLD=20/' /etc/systemd/system/essentia-tagger.service
-systemctl daemon-reload && systemctl restart essentia-tagger
-```
-
-## View Logs
-
-```bash
-# Real-time service logs
-journalctl -u essentia-tagger -f
-
-# Tagger logs (detailed file-by-file)
-ls -la /var/log/essentia-tagger/
-tail -f /var/log/essentia-tagger/essentia_tagger_*.log
-```
-
-## File Structure
-
-After setup, you should have:
-
-```
-/opt/essentia-tagger/
-├── tag_music.py              # Main tagger script
-├── essentia_watcher.sh       # File watcher script
-├── venv/                     # Python virtual environment
-│   ├── bin/
-│   ├── lib/
-│   └── ...
-└── models/                   # Essentia ML models
-    ├── discogs-effnet-bs64-1.pb
-    ├── genre_discogs400-discogs-effnet-1.pb
-    ├── genre_discogs400-discogs-effnet-1.json
-    ├── mtg_jamendo_moodtheme-discogs-effnet-1.pb
-    └── mtg_jamendo_moodtheme-discogs-effnet-1.json
-
-/etc/systemd/system/
-└── essentia-tagger.service   # Systemd service file
-
-/var/log/essentia-tagger/
-└── essentia_tagger_*.log     # Processing logs
-```
-
-## Workflow Summary
-
-1. You load music in **Picard** (via web UI at port 5801)
-2. You tag and save files in Picard
-3. Picard moves files to `/storage/Media/Audio/Music/Sources/Clean`
-4. The **file watcher** detects the new files
-5. After a 5-second debounce, **tag_music.py** analyzes each file
-6. Genre and mood tags are written to the file metadata
-7. You can verify tags in Picard or any music player
-
-## Quick Reference Card
-
-```bash
-# Check if service is running
-systemctl status essentia-tagger
-
-# View real-time logs
-journalctl -u essentia-tagger -f
-
-# Restart after config change
-systemctl restart essentia-tagger
-
-# Test a single file manually
-source /opt/essentia-tagger/venv/bin/activate
-python /opt/essentia-tagger/tag_music.py "/path/to/file.flac" --auto --single-file --model-dir /opt/essentia-tagger/models
-deactivate
-
-# Process a directory manually
-source /opt/essentia-tagger/venv/bin/activate
-python /opt/essentia-tagger/tag_music.py "/path/to/dir" --auto --model-dir /opt/essentia-tagger/models
-deactivate
-```
+- **NAS and CIFS** use polling. Every pass walks the selected trees, with directory listings distributed across `--scan-jobs` threads. Unchanged files with the same completed analysis and output settings skip hashing and inference. Mount only the desired root.
+- **Local Linux filesystems** can use `--watch inotify` with `inotifywait`. A timeout reconciles missed events.
+- **Startup and retries** include existing files. New and changed paths must keep the same size, timestamps and inode across the settling interval. A long paused transfer can still appear stable. Prefer atomic import moves or increase the interval. Failed files are logged and retried on subsequent passes.
+- **Workers** use the same engine for single and multiprocess operation. One parent writes SQLite and tags. `--workers 0` selects up to four workers, or two for MAEST. Each loads separate model instances. Start with one worker for GPU or constrained memory.
+- **Logs** are kept at `DATA_DIR/logs/tagger.log` with four rotated copies. `--quiet` suppresses informational console output. `--dry-run` can create logs and initialize the database schema but saves no predictions, exports or tag changes.
+
+For systemd, edit `essentia-tagger.service` to match your service account, paths and virtual environment. Install the models as that account under the configured model directory. The example unit uses `/opt/essentia-tagger/essentia_watcher.sh` and optional overrides from `/etc/default/essentia-tagger`. Set `WATCH_DIR` to Picard's or Lidarr's final destination.

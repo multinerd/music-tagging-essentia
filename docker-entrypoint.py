@@ -1,7 +1,34 @@
-"""Docker entrypoint that suppresses noisy Essentia warnings before running the tagger."""
-import essentia
-essentia.log.warningActive = False
-essentia.log.infoActive = False
+"""Pass CLI arguments directly, or use env-backed scan/watch presets."""
 
-import runpy
-runpy.run_path("tag_music.py", run_name="__main__")
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:] or ["scan"]
+script = "tag_music.py"
+if args[0] == "train":
+    script = "train_custom_genres.py"
+    args = args[1:]
+elif args[0] in ("watch", "scan"):
+    command = args.pop(0)
+    preset = [os.getenv("WATCH_DIR", "/music"), "--auto"]
+    if command == "watch":
+        preset.extend(["--watch", os.getenv("WATCH_MODE", "poll")])
+    for key in (
+        "GENRES",
+        "MOODS",
+        "GENRE_FORMAT",
+        "GENRE_THRESHOLD",
+        "MOOD_THRESHOLD",
+        "MAX_DURATION",
+        "BPM",
+        "GENRE_MAP",
+    ):
+        if os.getenv(key):
+            preset.extend(["--" + key.lower().replace("_", "-"), os.environ[key]])
+    if os.getenv("MODELS"):
+        preset.extend(["--models", *os.environ["MODELS"].split()])
+    if os.getenv("WRITE_FIELDS"):
+        preset.extend(["--fields", *os.environ["WRITE_FIELDS"].split()])
+    args = preset + args
+os.execv(sys.executable, [sys.executable, str(Path(__file__).with_name(script)), *args])

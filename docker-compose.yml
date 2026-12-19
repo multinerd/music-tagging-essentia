@@ -1,38 +1,46 @@
+x-settings: &settings
+  user: "${PUID:-1000}:${PGID:-1000}"
+  env_file:
+    - .env
+  # environment:
+  #   MODELS: default
+  #   GENRES: 3
+  #   MOODS: 5
+  #   GENRE_FORMAT: parent_child
+  #   GENRE_THRESHOLD: 15
+  #   MOOD_THRESHOLD: 0.5
+  #   MAX_DURATION: 300
+  #   WORKERS: 1
+  #   BPM: percival
+  #   GENRE_MAP: /models/genre_map.json
+  #   WRITE_MODE: none
+  #   WRITE_FIELDS: MOOD BPM INITIALKEY
+  #   WATCH_MODE: poll
+  #   POLL_INTERVAL: 300
+  #   SETTLE_SECONDS: 20
+  #   SCAN_JOBS: 4
+  volumes:
+    - ${MUSIC_DIR:-./music}:/music:${MUSIC_ACCESS:-ro}
+    - ${DATA_PATH:-./data}:/data
+    - ${MODEL_PATH:-./models}:/models
+  init: true
+  command: ["watch"]
+  restart: unless-stopped
+
 services:
   essentia-tagger:
-    build:
-      context: .
-      args:
-        # Set INCLUDE_MAEST=1 to bake in the high-accuracy 519-genre MAEST
-        # model (+332MB), then run with: ... essentia-tagger /music --auto --model maest
-        INCLUDE_MAEST: ${INCLUDE_MAEST:-0}
-    volumes:
-      - ${MUSIC_DIR:-./music}:/music
-    # Override CMD via environment or command
-    # Examples:
-    #   docker compose run essentia-tagger /music --auto --dry-run
-    #   docker compose run essentia-tagger /music/song.flac --auto --single-file
+    <<: *settings
+    image: ${DOCKERHUB_IMAGE:-essentia-to-metadata}:${IMAGE_VERSION:-local}-cpu
     profiles: ["cpu"]
 
   essentia-tagger-gpu:
-    build:
-      context: .
-      dockerfile: Dockerfile.gpu
-      args:
-        INCLUDE_MAEST: ${INCLUDE_MAEST:-0}
-    volumes:
-      - ${MUSIC_DIR:-./music}:/music
-    networks:
-      - essentia_net
+    <<: *settings
+    image: ${DOCKERHUB_IMAGE:-essentia-to-metadata}:${IMAGE_VERSION:-local}-gpu
+    profiles: ["gpu"]
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              count: all
+              count: 1
               capabilities: [gpu]
-    profiles: ["gpu"]
-
-networks:
-  essentia_net:
-    driver: bridge
