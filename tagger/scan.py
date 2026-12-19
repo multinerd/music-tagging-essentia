@@ -22,7 +22,7 @@ import numpy as np
 
 from . import audio, engine, tags
 from .catalog import AUDIO_EXTENSIONS
-from .classify import classify
+from .classify import classify, bpm_diagnostics
 from .store import Store
 
 logger = logging.getLogger(__name__)
@@ -103,6 +103,8 @@ def export_results(cfg, path, aid, revs, data, vector, fields, evidence):
                 "path": str(path),
                 "audio_id": aid,
                 "seconds": cfg.max_duration,
+                "maest_duration": cfg.maest_duration,
+                "bpm_diagnostics": bpm_diagnostics(data),
                 "models": revs,
                 "predictions": data,
                 "proposed": fields,
@@ -111,6 +113,8 @@ def export_results(cfg, path, aid, revs, data, vector, fields, evidence):
             write(stem.with_suffix(".json"), json.dumps(doc, indent=2, ensure_ascii=False).encode())
         if "txt" in cfg.export:
             lines = [str(path), aid]
+            if bpm_diagnostics(data):
+                lines.append("BPM diagnostics: " + json.dumps(bpm_diagnostics(data)))
             for name, results in data.items():
                 lines.append(f"\n[{name}]  {revs[name]}")
                 items = list(results.items())
@@ -122,6 +126,11 @@ def export_results(cfg, path, aid, revs, data, vector, fields, evidence):
             write(stem.with_suffix(".npy"), np.frombuffer(vector, dtype="<f4"))
     if cfg.embedding_out:
         write(cfg.embedding_out, np.frombuffer(vector, dtype="<f4"))
+
+
+def timed_analyze(*args):
+    start = time.monotonic()
+    return (*engine.analyze(*args), time.monotonic() - start)
 
 
 def run_once(cfg, store, pool, revs, policy, roots):
@@ -140,11 +149,17 @@ def run_once(cfg, store, pool, revs, policy, roots):
     total = sum(issue is None for _, issue in discovered)
     logger.info("Discovered %d audio files", total)
 
+    full_times = []
+    partial_times = []
+    partial_count = 0
+
     def progress():
         done = totals["analyzed"] + totals["cached"] + totals["unchanged"] + totals["waiting"] + file_failures
         elapsed = time.monotonic() - started
-        eta = elapsed / done * max(0, total - done) if done else 0
-        logger.info("Progress %d/%d (%.1f%%) | elapsed %.1fs | ETA %.1fs", done, total, 100 * done / max(1, total), elapsed, eta)
+        remaining = max(0, total - done)
+        eta = (sum(full_times) / len(full_times) * remaining / cfg.workers) if full_times else None
+        eta_text = "0s" if not remaining else (f"{eta:.1f}s (assuming uncached remaining)" if eta is not None else "pending full-track timing")
+        logger.info("Progress %d/%d (%.1f%%) | cached=%d | full=%d | partial=%d | failed=%d | elapsed %.1fs | ETA %s", done, total, 100 * done / max(1, total), totals["cached"], totals["analyzed"] - partial_count, partial_count, file_failures, elapsed, eta_text)
 
     file_failures = 0
 
@@ -155,8 +170,9 @@ def run_once(cfg, store, pool, revs, policy, roots):
             store.failed(path, exc)
 
     def complete(context, outcome):
-        path, sig, aid, data = context
-        new, vector, errors = outcome
+        nonlocal partial_count
+        path, sig, aid, data, missing = context
+        new, vector, errors, duration = outcome
         if audio.signature(path) != sig:
             raise ValueError("File changed while processing. Retry after it settles.")
         data.update(new)
@@ -173,6 +189,12 @@ def run_once(cfg, store, pool, revs, policy, roots):
         export_results(cfg, path, aid, revs, data, vector, fields, evidence)
         if not cfg.dry_run:
             store.finish(path, sig, aid, policy, actions)
+        if new:
+            if len(missing) == len(revs):
+                full_times.append(duration)
+            else:
+                partial_count += 1
+                partial_times.append(duration)
         totals["analyzed" if new else "cached"] += 1
         progress()
         logger.info(
@@ -217,17 +239,17 @@ def run_once(cfg, store, pool, revs, policy, roots):
             aid = previous[1] if same and not cfg.verify_audio else audio.audio_id(path)
             data, pooled = store.lookup(aid, revs)
             missing = [name for name in revs if name not in data or cfg.force or name in (cfg.refresh_models or [])]
-            context = (path, sig, aid, data)
+            context = (path, sig, aid, data, missing)
             if not missing:
-                complete(context, ({}, pooled, {}))
+                complete(context, ({}, pooled, {}, 0))
                 continue
             if cfg.cached_only:
                 raise ValueError("Uncached models: " + ", ".join(missing))
-            args = (path, missing, cfg.model_dir, cfg.max_duration, cfg.custom_model, pooled)
+            args = (path, missing, cfg.model_dir, cfg.max_duration, cfg.custom_model, pooled, cfg.maest_duration)
             if pool is None:
-                complete(context, engine.analyze(*args))
+                complete(context, timed_analyze(*args))
             else:
-                jobs[pool.submit(engine.analyze, *args)] = context
+                jobs[pool.submit(timed_analyze, *args)] = context
                 if len(jobs) >= cfg.workers * 2:
                     drain()
         except Exception as exc:
@@ -254,10 +276,10 @@ def run(cfg, roots):
 
 
 def run_locked(cfg, roots):
-    revs = engine.revisions(cfg.selected, cfg.max_duration, cfg.custom_model)
+    revs = engine.revisions(cfg.selected, cfg.max_duration, cfg.custom_model, cfg.maest_duration)
     policy = engine.fingerprint(
         [
-            "metadata-v2",
+            "metadata-v3",
             revs,
             cfg.write,
             cfg.confidence_tags,
@@ -282,7 +304,7 @@ def run_locked(cfg, roots):
     pool = None
     try:
         if not cfg.dry_run:
-            store.record_models(revs, cfg.max_duration, cfg.custom_model)
+            store.record_models(revs, cfg.max_duration, cfg.custom_model, cfg.maest_duration)
         if cfg.workers > 1 and not cfg.cached_only:
             pool = ProcessPoolExecutor(cfg.workers, mp_context=multiprocessing.get_context("spawn"))
         while True:

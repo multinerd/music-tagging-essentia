@@ -111,4 +111,4 @@ The upstream MIT license is in [LICENSE](LICENSE). The Docker images install thi
 
 ### Tempo and scan diagnostics
 
-With `--bpm both`, TempoCNN is the default primary BPM and Percival is retained separately. Set `BPM_PRIMARY` in the Docker environment or use `--bpm-primary percival` to override it. Scans report progress after discovery and estimated remaining time based on completed files; mixed cached and uncached files can skew early estimates.
+With `--bpm both`, TempoCNN is the default primary BPM and Percival is retained separately. Set `BPM_PRIMARY` in the Docker environment or use `--bpm-primary percival` to override it. Both estimator-specific BPM fields are retained. JSON/TXT exports include tempo agreement diagnostics. Scans report cached, full and partial counts; ETA uses full-track inference timings and assumes remaining tracks are uncached. Set `MAEST_DURATION=30` (or `--maest-duration 30`) to benchmark a centered 30-second sample independently of other models. Zero preserves full analysis. Changing this setting invalidates only MAEST when it changes the effective duration. MAEST logs predictor setup and inference separately.

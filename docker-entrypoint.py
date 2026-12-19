@@ -21,6 +21,7 @@ elif args[0] in ("watch", "scan"):
         "GENRE_THRESHOLD",
         "MOOD_THRESHOLD",
         "MAX_DURATION",
+        "MAEST_DURATION",
         "BPM",
         "BPM_PRIMARY",
         "GENRE_MAP",

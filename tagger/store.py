@@ -57,7 +57,7 @@ class Store:
     def close(self):
         self.db.close()
 
-    def record_models(self, revs, seconds, custom):
+    def record_models(self, revs, seconds, custom, maest_seconds=0):
         from importlib.metadata import version
 
         from .catalog import REGISTRY, digest
@@ -70,7 +70,7 @@ class Store:
                     weights, metadata = digest(str(custom) + ".npz"), digest(str(custom) + ".json")
                 self.db.execute(
                     "INSERT OR IGNORE INTO model_versions_used VALUES (?,?,?,?,?,?)",
-                    (revision, model, seconds, version("essentia-tensorflow"), weights, metadata),
+                    (revision, model, min(seconds, maest_seconds) if seconds and maest_seconds and model == "maest" else (maest_seconds if model == "maest" and maest_seconds else seconds), version("essentia-tensorflow"), weights, metadata),
                 )
 
     def current(self, path):

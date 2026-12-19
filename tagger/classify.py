@@ -20,6 +20,8 @@ ALIASES = {
     "electricguitar": "Electric Guitar", "electricpiano": "Electric Piano",
     "drummachine": "Drum Machine", "easylistening": "Easy Listening",
     "popfolk": "Folk Pop", "poprock": "Pop Rock", "singersongwriter": "Singer-Songwriter",
+    "deephouse": "Deep House", "drumnbass": "Drum and Bass", "drum n bass": "Drum and Bass",
+    "rnb": "R&B", "dance-pop": "Dance Pop", "synth": "Synthesizer",
     "nonsad": "Non Sad", "psy-trance": "Psytrance",
 }
 
@@ -143,9 +145,29 @@ def classify(values, cfg):
         add("INITIALKEY", item["key"] + " " + item["scale"], "key", item["key"], item["strength"])
     for name in ("percival", "tempocnn"):
         if name in values:
-            field = "BPM" if name == cfg.bpm_primary else "BPM_" + name.upper()
-            add(field, str(round(values[name]["bpm"])), name, "bpm", None)
+            add("BPM_" + name.upper(), str(round(values[name]["bpm"])), name, "bpm", None)
+    primary = next((name for name in (cfg.bpm_primary, "tempocnn", "percival") if name in values), None)
+    if primary:
+        add("BPM", str(round(values[primary]["bpm"])), primary, "bpm", None)
     if cfg.write == "custom":
         fields = {"ESSENTIA_PREDICTED_" + k: v for k, v in fields.items()}
         evidence = {"ESSENTIA_PREDICTED_" + k: v for k, v in evidence.items()}
     return fields, evidence
+
+
+def bpm_diagnostics(values):
+    if not all(name in values for name in ("percival", "tempocnn")):
+        return None
+    p, t = (float(values[name]["bpm"]) for name in ("percival", "tempocnn"))
+    ratio = p / t
+    if round(p) == round(t):
+        status = "agreement"
+    elif abs(ratio - 1) <= 0.03:
+        status = "minor_deviation"
+    elif abs(ratio - 0.5) <= 0.015:
+        status = "percival_half_time"
+    elif abs(ratio - 2) <= 0.06:
+        status = "percival_double_time"
+    else:
+        status = "conflict"
+    return {"percival": p, "tempocnn": t, "ratio": ratio, "status": status}

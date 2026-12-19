@@ -61,6 +61,7 @@ def parser():
     p.add_argument("--bpm", choices=["percival", "tempocnn", "both", "none"])
     p.add_argument("--no-bpm", dest="bpm", action="store_const", const="none")
     p.add_argument("--bpm-primary", choices=["percival", "tempocnn"], default="tempocnn")
+    p.add_argument("--maest-duration", type=int, default=0, help="Centered MAEST sample in seconds; 0 uses the full analysis signal")
     p.add_argument("--max-duration", type=int, default=300, help="Seconds per track, 0 for all")
     p.add_argument(
         "--workers",
@@ -316,7 +317,7 @@ def main():
     if (
         min(cfg.workers, cfg.scan_jobs, cfg.genres, cfg.moods, cfg.max_labels, cfg.poll_interval)
         < 1
-        or min(cfg.settle, cfg.max_duration) < 0
+        or min(cfg.settle, cfg.max_duration, cfg.maest_duration) < 0
     ):
         raise ValueError("Limits must be positive. Duration and settle can also be zero.")
     if any(

@@ -9,3 +9,8 @@
 - Improve SQLite initialization diagnostics.
 - Normalize common model label aliases without changing raw predictions.
 - Report discovery totals, scan progress, elapsed time, estimated remaining time and model timings (single-worker logging).
+
+- Add independent centered MAEST sampling and setup/inference timing.
+- Preserve both BPM fields and export agreement diagnostics.
+- Estimate remaining work from full-track inference rather than cached completions.
+- Extend vocabulary aliases.

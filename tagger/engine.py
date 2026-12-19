@@ -20,11 +20,13 @@ def fingerprint(value):
     ).hexdigest()
 
 
-def revisions(models, seconds, custom):
+def revisions(models, seconds, custom, maest_seconds=0):
     shared = ["audio-v1", version("essentia-tensorflow"), seconds]
     revisions = {}
     for name in models:
         identity = [*shared, name, REGISTRY.get(name)]
+        if name == "maest" and maest_seconds and (not seconds or maest_seconds < seconds):
+            identity.extend(["maest-center-v1", maest_seconds])
         if name == "percival":
             identity.append("fresh-estimator-v2")
         if name in HEADS or name == "custom":
@@ -95,7 +97,7 @@ def predict_custom(classifier, vector):
     return probabilities(scores, info["classes"])
 
 
-def analyze(path, names, root, seconds, custom, pooled=None):
+def analyze(path, names, root, seconds, custom, pooled=None, maest_seconds=0):
     """Return all labels before filtering. Retain successes on partial failure."""
     from functools import cache
 
@@ -116,12 +118,15 @@ def analyze(path, names, root, seconds, custom, pooled=None):
     for name in names:
         try:
             started = time.monotonic()
+            before = model.cache_info()
             if name == "percival":
                 from essentia.standard import PercivalBpmEstimator
 
                 operator = PercivalBpmEstimator()
             else:
                 operator = model(root, name, custom)
+            if name == "maest":
+                logging.getLogger(__name__).info("%s | model=maest | predictor=%s | setup=%.2fs", path, "cached" if model.cache_info().hits > before.hits else "new", time.monotonic() - started)
             if name == "embedding":
                 pooled = frames().mean(axis=0).astype("<f4").tobytes()
                 result = {"dimensions": 1280, "pooling": "mean", "dtype": "float32-le"}
@@ -147,7 +152,16 @@ def analyze(path, names, root, seconds, custom, pooled=None):
             else:
                 predictor, labels = operator
                 data = signal(16000) if name == "maest" else frames()
-                result = probabilities(predictor(data), labels)
+                if name == "maest":
+                    if maest_seconds and len(data) > maest_seconds * 16000:
+                        length = maest_seconds * 16000
+                        offset = (len(data) - length) // 2
+                        data = data[offset:offset + length]
+                    inference_started = time.monotonic()
+                    result = probabilities(predictor(data), labels)
+                    logging.getLogger(__name__).info("%s | model=maest | audio=%.1fs | inference=%.2fs", path, len(data) / 16000, time.monotonic() - inference_started)
+                else:
+                    result = probabilities(predictor(data), labels)
             if "bpm" in result and result["bpm"] <= 0:
                 raise ValueError("No tempo detected")
             json.dumps(result, allow_nan=False)
