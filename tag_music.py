@@ -60,7 +60,7 @@ def parser():
     p.add_argument("--key", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--bpm", choices=["percival", "tempocnn", "both", "none"])
     p.add_argument("--no-bpm", dest="bpm", action="store_const", const="none")
-    p.add_argument("--bpm-primary", choices=["percival", "tempocnn"], default="percival")
+    p.add_argument("--bpm-primary", choices=["percival", "tempocnn"], default="tempocnn")
     p.add_argument("--max-duration", type=int, default=300, help="Seconds per track, 0 for all")
     p.add_argument(
         "--workers",
@@ -117,6 +117,7 @@ def parser():
         action="store_true",
         help="Preview without persisting predictions, exports or tag edits",
     )
+    p.add_argument("--refresh-models", nargs="+", help="Recompute only named selected models")
     p.add_argument("--force", action="store_true", help="Recompute requested predictions once")
     p.add_argument(
         "--verify-audio", action="store_true", help="Rehash even if file attributes match"
@@ -302,12 +303,14 @@ def main():
         raise ValueError("Invalid write mode")
     if cfg.write == "none" and (cfg.overwrite or cfg.reapply):
         raise ValueError("Specify a --write mode before changing fields")
-    if cfg.watch and (cfg.force or cfg.reapply or cfg.overwrite or cfg.dry_run or cfg.verify_audio):
+    if cfg.watch and (cfg.refresh_models or cfg.force or cfg.reapply or cfg.overwrite or cfg.dry_run or cfg.verify_audio):
         raise ValueError(
             "Use force, reapply, overwrite, dry-run and verification only in one-shot scans"
         )
-    if cfg.force and cfg.cached_only:
+    if (cfg.force or cfg.refresh_models) and cfg.cached_only:
         raise ValueError("--force conflicts with --cached-only")
+    if cfg.refresh_models and not set(cfg.refresh_models).issubset(cfg.selected):
+        raise ValueError("Refresh models must be selected analyses")
     if cfg.fields:
         cfg.fields = [s.upper() for s in cfg.fields]
     if (

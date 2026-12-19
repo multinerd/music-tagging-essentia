@@ -85,3 +85,7 @@ SELECT audio_id, path, vector FROM embeddings WHERE revision = :revision;
 Read each blob with `numpy.frombuffer(blob, dtype="<f4")`, normalize by its nonzero Euclidean norm and rank by dot product against a normalized seed. Deduplicate by audio ID, map container paths to Navidrome song IDs, and filter out unavailable tracks. For large libraries, precompute neighbors or build an index per revision. An average of normalized favorites, normalized again, can seed a playlist. Optionally rerank by key or tempo. These vectors are useful across genre boundaries, but averaging discards time order and can hide transitions.
 
 A generator needs a compatible conditioning interface. [MusicGen-Style](https://github.com/facebookresearch/audiocraft/blob/main/docs/MUSICGEN_STYLE.md) uses a short reference audio excerpt with its own encoder. You can use the saved genre, tempo, instrumentation and mood as prompt ingredients, then analyze generated candidates and compare their vectors with the reference. An EffNet vector alone does not encode a playable recording or an exact melody.
+
+### Targeted refresh
+
+`--refresh-models percival` recomputes that selected model while reusing other selected cached results. The Percival implementation revision automatically excludes previous Percival results from current lookups; historical rows remain intact. Scan and watcher processes sharing a data directory use an advisory `scan.lock` file. Do not remove it while a process is running.

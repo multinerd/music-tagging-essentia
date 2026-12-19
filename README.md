@@ -108,3 +108,7 @@ The branch is local. To publish to a GitHub fork you own, add its URL as `origin
 ## Licensing
 
 The upstream MIT license is in [LICENSE](LICENSE). The Docker images install third-party software including Essentia. Review [Essentia licensing](https://essentia.upf.edu/licensing_information.html), individual model metadata and dependency terms before redistributing an image or using these models commercially. Weights are stored separately from the source and images.
+
+### Tempo and scan diagnostics
+
+With `--bpm both`, TempoCNN is the default primary BPM and Percival is retained separately. Set `BPM_PRIMARY` in the Docker environment or use `--bpm-primary percival` to override it. Scans report progress after discovery and estimated remaining time based on completed files; mixed cached and uncached files can skew early estimates.

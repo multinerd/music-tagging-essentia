@@ -15,6 +15,19 @@ FIELDS = {
 BACKGROUND = {"other", "_other", "none", "background"}
 
 
+ALIASES = {
+    "hiphop": "Hip Hop", "hip-hop": "Hip Hop", "acousticguitar": "Acoustic Guitar",
+    "electricguitar": "Electric Guitar", "electricpiano": "Electric Piano",
+    "drummachine": "Drum Machine", "easylistening": "Easy Listening",
+    "popfolk": "Folk Pop", "poprock": "Pop Rock", "singersongwriter": "Singer-Songwriter",
+    "nonsad": "Non Sad", "psy-trance": "Psytrance",
+}
+
+
+def normalize(label):
+    return ALIASES.get(label.casefold(), label)
+
+
 def genre_map(path):
     if not path:
         return {}, set()
@@ -58,6 +71,8 @@ def classify(values, cfg):
     evidence = {}
 
     def add(field, label, model, raw, score):
+        if not (field.startswith("GENRE") and cfg.genre_format == "raw"):
+            label = normalize(label)
         if not label.strip():
             return
         options = fields.setdefault(field, [])

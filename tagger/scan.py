@@ -1,6 +1,7 @@
 """Bounded discovery and inference. Only the parent commits results or edits files."""
 
 import json
+import fcntl
 import logging
 import multiprocessing
 import os
@@ -134,6 +135,18 @@ def run_once(cfg, store, pool, revs, policy, roots):
         "failed": 0,
     }
     jobs = {}
+    started = time.monotonic()
+    discovered = list(discover(roots, cfg.scan_jobs))
+    total = sum(issue is None for _, issue in discovered)
+    logger.info("Discovered %d audio files", total)
+
+    def progress():
+        done = totals["analyzed"] + totals["cached"] + totals["unchanged"] + totals["waiting"] + file_failures
+        elapsed = time.monotonic() - started
+        eta = elapsed / done * max(0, total - done) if done else 0
+        logger.info("Progress %d/%d (%.1f%%) | elapsed %.1fs | ETA %.1fs", done, total, 100 * done / max(1, total), elapsed, eta)
+
+    file_failures = 0
 
     def failure(path, exc):
         totals["failed"] += 1
@@ -161,6 +174,7 @@ def run_once(cfg, store, pool, revs, policy, roots):
         if not cfg.dry_run:
             store.finish(path, sig, aid, policy, actions)
         totals["analyzed" if new else "cached"] += 1
+        progress()
         logger.info(
             "%s | %s | %s | %s=%s",
             path,
@@ -171,16 +185,19 @@ def run_once(cfg, store, pool, revs, policy, roots):
         )
 
     def drain():
+        nonlocal file_failures
         for future in wait(jobs, return_when=FIRST_COMPLETED).done:
             context = jobs.pop(future)
             try:
                 complete(context, future.result())
             except Exception as exc:
+                file_failures += 1
                 failure(context[0], exc)
+                progress()
                 if isinstance(exc, BrokenProcessPool):
                     raise
 
-    for path, issue in discover(roots, cfg.scan_jobs):
+    for path, issue in discovered:
         if issue:
             failure(path, issue)
             continue
@@ -191,13 +208,15 @@ def run_once(cfg, store, pool, revs, policy, roots):
             same = previous and previous[0] == sig
             if cfg.watch and same and previous[2] == policy:
                 totals["unchanged"] += 1
+                progress()
                 continue
             if cfg.watch and not store.stable(path, sig, cfg.settle):
                 totals["waiting"] += 1
+                progress()
                 continue
             aid = previous[1] if same and not cfg.verify_audio else audio.audio_id(path)
             data, pooled = store.lookup(aid, revs)
-            missing = [name for name in revs if name not in data or cfg.force]
+            missing = [name for name in revs if name not in data or cfg.force or name in (cfg.refresh_models or [])]
             context = (path, sig, aid, data)
             if not missing:
                 complete(context, ({}, pooled, {}))
@@ -212,7 +231,9 @@ def run_once(cfg, store, pool, revs, policy, roots):
                 if len(jobs) >= cfg.workers * 2:
                     drain()
         except Exception as exc:
+            file_failures += 1
             failure(path, exc)
+            progress()
             if isinstance(exc, BrokenProcessPool):
                 raise
     while jobs:
@@ -223,10 +244,20 @@ def run_once(cfg, store, pool, revs, policy, roots):
 
 
 def run(cfg, roots):
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    with (cfg.data_dir / "scan.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Another scan or watcher is using this data directory") from exc
+        return run_locked(cfg, roots)
+
+
+def run_locked(cfg, roots):
     revs = engine.revisions(cfg.selected, cfg.max_duration, cfg.custom_model)
     policy = engine.fingerprint(
         [
-            "metadata-v1",
+            "metadata-v2",
             revs,
             cfg.write,
             cfg.confidence_tags,

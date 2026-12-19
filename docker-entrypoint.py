@@ -22,6 +22,7 @@ elif args[0] in ("watch", "scan"):
         "MOOD_THRESHOLD",
         "MAX_DURATION",
         "BPM",
+        "BPM_PRIMARY",
         "GENRE_MAP",
     ):
         if os.getenv(key):

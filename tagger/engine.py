@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import logging
+import time
 from functools import lru_cache
 from importlib.metadata import version
 from pathlib import Path
@@ -23,6 +25,8 @@ def revisions(models, seconds, custom):
     revisions = {}
     for name in models:
         identity = [*shared, name, REGISTRY.get(name)]
+        if name == "percival":
+            identity.append("fresh-estimator-v2")
         if name in HEADS or name == "custom":
             identity.append(REGISTRY["embedding"])
         if name == "custom":
@@ -111,7 +115,13 @@ def analyze(path, names, root, seconds, custom, pooled=None):
     errors = {}
     for name in names:
         try:
-            operator = model(root, name, custom)
+            started = time.monotonic()
+            if name == "percival":
+                from essentia.standard import PercivalBpmEstimator
+
+                operator = PercivalBpmEstimator()
+            else:
+                operator = model(root, name, custom)
             if name == "embedding":
                 pooled = frames().mean(axis=0).astype("<f4").tobytes()
                 result = {"dimensions": 1280, "pooling": "mean", "dtype": "float32-le"}
@@ -144,4 +154,6 @@ def analyze(path, names, root, seconds, custom, pooled=None):
             values[name] = result
         except Exception as exc:  # noqa: BLE001 - isolate errors from different model backends
             errors[name] = f"{type(exc).__name__}: {exc}"
+        finally:
+            logging.getLogger(__name__).info("%s | model=%s | elapsed=%.2fs", path, name, time.monotonic() - started)
     return values, pooled, errors
